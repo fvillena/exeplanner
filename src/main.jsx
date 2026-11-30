@@ -556,6 +556,7 @@ function AdminView() {
   const [attempt, setAttempt] = useState(0);
   const [deletingId, setDeletingId] = useState(null);
   const [filters, setFilters] = useState({ name: "", student: "" });
+  const [sorting, setSorting] = useState({ sortBy: "updatedAt", sortOrder: "desc" });
   const hasFilters = Object.values(filters).some(Boolean);
 
   useEffect(() => {
@@ -575,7 +576,7 @@ function AdminView() {
     let cancelled = false;
     setLoading(true);
     setError("");
-    getAdminPlans(page, filters).then((data) => {
+    getAdminPlans(page, filters, sorting).then((data) => {
       if (cancelled) return;
       if (page > data.pages && page > 1) { setPage(Math.max(1, data.pages)); return; }
       setResult(data);
@@ -586,7 +587,7 @@ function AdminView() {
       if (failure.status === 401) setStatus("anonymous");
     }).finally(() => { if (!cancelled) setLoading(false); });
     return () => { cancelled = true; };
-  }, [status, page, attempt, filters]);
+  }, [status, page, attempt, filters, sorting]);
 
   async function signIn(event) {
     event.preventDefault();
@@ -637,6 +638,12 @@ function AdminView() {
     setLoading(true);
   }
 
+  function changeSort(key) {
+    setSorting((current) => ({ sortBy: key, sortOrder: current.sortBy === key && current.sortOrder === "desc" ? "asc" : "desc" }));
+    setPage(1);
+    setLoading(true);
+  }
+
   return <div className="shared-page admin-page">
     <header className="topbar student-topbar">
       <a className="brand topbar-brand" href="/"><div className="brand-mark"><Activity size={20} /></div><span>exe<span>planner</span></span></a>
@@ -645,7 +652,7 @@ function AdminView() {
     <main>
       <div className="shared-heading">
         <div><h1>{status === "authenticated" ? "Todas las planificaciones" : "Acceso de administrador"}</h1>
-          <p>{status === "authenticated" ? "Consulta los planes guardados, del más reciente al más antiguo." : "Utiliza las credenciales de administración configuradas en el servidor."}</p></div>
+          <p>{status === "authenticated" ? "Consulta los planes guardados. Pulsa una columna de fecha para cambiar el orden." : "Utiliza las credenciales de administración configuradas en el servidor."}</p></div>
         {status === "authenticated" && <button className="outline-btn" disabled={busy} onClick={signOut}>{busy && !deletingId ? "Cerrando sesión..." : "Cerrar sesión"}</button>}
       </div>
       {error && <p className="error-banner admin-error" role="alert">{error}</p>}
@@ -665,7 +672,11 @@ function AdminView() {
             <caption className="sr-only">Planificaciones guardadas</caption>
             <thead><tr>{[["name", "Planificación"], ["student", "Estudiante"]].map(([key, label]) => <th scope="col" key={key}>
               <label className="admin-column-filter">{label}<input type="search" aria-label={`Filtrar por ${label.toLowerCase()}`} placeholder="Filtrar..." maxLength={200} value={filters[key]} disabled={busy} onChange={(event) => changeFilter(key, event.target.value)} /></label>
-            </th>)}<th scope="col">Creación</th><th scope="col">Última actualización</th><th scope="col">Enlaces</th><th scope="col">Acciones</th></tr></thead>
+            </th>)}{[["createdAt", "Creación"], ["updatedAt", "Última actualización"]].map(([key, label]) => <th scope="col" key={key} aria-sort={sorting.sortBy === key ? (sorting.sortOrder === "asc" ? "ascending" : "descending") : undefined}>
+              <button className="admin-sort" disabled={busy} onClick={() => changeSort(key)} aria-label={`Ordenar por ${label.toLowerCase()}`}>
+                {label}<span aria-hidden="true">{sorting.sortBy === key ? (sorting.sortOrder === "asc" ? " ↑" : " ↓") : " ↕"}</span>
+              </button>
+            </th>)}<th scope="col">Enlaces</th><th scope="col">Acciones</th></tr></thead>
             <tbody>{!loading && result?.plans.map((plan) => <tr key={plan.id}>
               <td><strong>{plan.name || "Sin título"}</strong></td><td>{plan.student || "Sin especificar"}</td>
               <td>{formatSharedDate(plan.createdAt)}</td><td>{formatSharedDate(plan.updatedAt)}</td>

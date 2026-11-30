@@ -242,6 +242,52 @@ test("listado paginado, orden estable y proyección mínima sin datos médicos n
   assert.equal(calls.length, 4);
 });
 
+test("ordena por ambas fechas en ambos sentidos antes de paginar con desempate estable", async (t) => {
+  const calls = [];
+  const documents = Array.from({ length: 30 }, (_, index) => ({
+    _id: String(index).padStart(2, "0"),
+    createdAt: new Date(2026, 0, Math.floor(index / 2) + 1),
+    updatedAt: new Date(2026, 0, 30 - Math.floor(index / 3)),
+    prescribedPlan: { student: "Ana" },
+  }));
+  const { request, login } = await setup(t, { getPlans: () => ({
+    find(filter) {
+      assert.deepEqual(filter, { "prescribedPlan.student": { $regex: "Ana", $options: "i" } });
+      let sorting;
+      let skip;
+      return {
+        sort(value) { sorting = value; calls.push(value); return this; },
+        skip(value) { skip = value; return this; },
+        limit(value) { assert.equal(value, 25); return this; },
+        async toArray() {
+          const [field, direction] = Object.entries(sorting)[0];
+          return [...documents].sort((a, b) => direction * (a[field] - b[field] || a._id.localeCompare(b._id))).slice(skip, skip + 25);
+        },
+      };
+    },
+    async countDocuments() { return documents.length; },
+  }) });
+  const headers = { cookie: cookieFrom(await login()) };
+  for (const field of ["createdAt", "updatedAt"]) {
+    for (const order of ["asc", "desc"]) {
+      const direction = order === "asc" ? 1 : -1;
+      const expected = [...documents].sort((a, b) => direction * (a[field] - b[field] || a._id.localeCompare(b._id)));
+      const ids = [];
+      for (const page of [1, 2]) {
+        const response = await request(`/plans?student=Ana&sortBy=${field}&sortOrder=${order}&page=${page}`, { headers });
+        assert.equal(response.status, 200);
+        ids.push(...(await response.json()).plans.map((plan) => plan.id));
+        assert.deepEqual(calls.at(-1), { [field]: direction, _id: direction });
+      }
+      assert.deepEqual(ids, expected.map((doc) => doc._id));
+    }
+  }
+  for (const query of ["sortBy=name", "sortBy=", "sortOrder=invalid", "sortOrder=asc&sortOrder=desc", "sortBy=createdAt&sortBy=updatedAt"]) {
+    await assertError(await request(`/plans?${query}`, { headers }), 400);
+  }
+  assert.equal(calls.length, 8);
+});
+
 test("filtros combinados aplicados antes de paginar y contar, con texto literal", async (t) => {
   const filters = [];
   const expected = {

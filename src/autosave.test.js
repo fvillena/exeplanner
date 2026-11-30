@@ -272,8 +272,8 @@ test("admin column filters reset pagination, combine and remain available for em
   const input = (label) => app.find((node) => node.type === "input" && node.props["aria-label"] === label);
   assert.equal(input("Filtrar por creación"), undefined);
   assert.equal(input("Filtrar por última actualización"), undefined);
-  assert.ok(app.find((node) => node.type === "th" && node.props.children.includes("Creación")));
-  assert.ok(app.find((node) => node.type === "th" && node.props.children.includes("Última actualización")));
+  assert.ok(app.find((node) => node.props?.["aria-label"] === "Ordenar por creación"));
+  assert.ok(app.find((node) => node.props?.["aria-label"] === "Ordenar por última actualización"));
   input("Filtrar por estudiante").props.onChange({ target: { value: "Ana" } });
   app.render();
   assert.ok(input("Filtrar por estudiante"));
@@ -289,6 +289,46 @@ test("admin column filters reset pagination, combine and remain available for em
   app.render(); await app.flush();
   assert.equal(input("Filtrar por estudiante").props.value, "");
   assert.equal(calls.at(-1).name, "");
+});
+
+test("admin date sorting toggles direction, resets page and preserves filters across pages", async () => {
+  const calls = [];
+  const app = editor({}, {
+    getAdminSession: async () => ({}),
+    getAdminPlans: async (page, filters, sorting) => {
+      calls.push({ page, ...filters, ...sorting });
+      return { page, total: 26, pages: 2, plans: [{ id: "1", name: "Fuerza" }] };
+    },
+  }, "AdminView");
+  await app.flush(); await app.flush();
+  const click = async (label) => {
+    app.find((node) => node.props?.["aria-label"] === label).props.onClick();
+    app.render(); await app.flush();
+  };
+  assert.equal(calls.at(-1).sortBy, "updatedAt");
+  assert.equal(calls.at(-1).sortOrder, "desc");
+  app.find((node) => node.props?.["aria-label"] === "Filtrar por estudiante").props.onChange({ target: { value: "Ana" } });
+  app.render(); await app.flush();
+  app.find((node) => node.type === "button" && node.props.children.includes("Siguiente")).props.onClick();
+  app.render(); await app.flush();
+  assert.equal(calls.at(-1).page, 2);
+  await click("Ordenar por creación");
+  assert.equal(calls.at(-1).page, 1);
+  assert.equal(calls.at(-1).student, "Ana");
+  assert.equal(calls.at(-1).sortBy, "createdAt");
+  assert.equal(calls.at(-1).sortOrder, "desc");
+  assert.ok(app.find((node) => node.type === "th" && node.props["aria-sort"] === "descending"));
+  await click("Ordenar por creación");
+  assert.equal(calls.at(-1).sortOrder, "asc");
+  assert.ok(app.find((node) => node.type === "th" && node.props["aria-sort"] === "ascending"));
+  app.find((node) => node.type === "button" && node.props.children.includes("Siguiente")).props.onClick();
+  app.render(); await app.flush();
+  assert.equal(calls.at(-1).sortBy, "createdAt");
+  assert.equal(calls.at(-1).sortOrder, "asc");
+  await click("Ordenar por última actualización");
+  assert.equal(calls.at(-1).page, 1);
+  assert.equal(calls.at(-1).sortBy, "updatedAt");
+  assert.equal(calls.at(-1).sortOrder, "desc");
 });
 
 test("admin ignores stale results when typing a new column filter", async () => {

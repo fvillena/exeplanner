@@ -28,8 +28,8 @@ export const resetPrescriberExecution = (id, token, payload) => request(`/api/pl
 export const getAdminSession = () => request("/api/admin/session", { cache: "no-store" });
 export const loginAdmin = (username, password) => request("/api/admin/session", { method: "POST", body: JSON.stringify({ username, password }) });
 export const logoutAdmin = () => request("/api/admin/session", { method: "DELETE" });
-export const getAdminPlans = (page, filters = {}) => {
-  const query = new URLSearchParams({ page: String(page) });
+export const getAdminPlans = (page, filters = {}, sorting = { sortBy: "updatedAt", sortOrder: "desc" }) => {
+  const query = new URLSearchParams({ page: String(page), ...sorting });
   for (const [key, value] of Object.entries(filters)) {
     if (value) query.set(key, value);
   }

@@ -96,6 +96,12 @@ export function createAdminRouter({ getPlans, username, password }) {
       || !Number.isSafeInteger(page) || !Number.isSafeInteger(page * PAGE_SIZE)) {
       return res.status(400).json({ error: "Página no válida" });
     }
+    const sortBy = req.query.sortBy ?? "updatedAt";
+    const sortOrder = req.query.sortOrder ?? "desc";
+    if (!["createdAt", "updatedAt"].includes(sortBy) || !["asc", "desc"].includes(sortOrder)) {
+      return res.status(400).json({ error: "Ordenación no válida" });
+    }
+    const direction = sortOrder === "asc" ? 1 : -1;
     const filter = {};
     for (const [key, field] of [["name", "prescribedPlan.name"], ["student", "prescribedPlan.student"]]) {
       const value = req.query[key];
@@ -125,7 +131,7 @@ export function createAdminRouter({ getPlans, username, password }) {
         createdAt: 1, updatedAt: 1, prescriberToken: 1, studentToken: 1,
       };
       const [documents, total] = await Promise.all([
-        collection.find(filter, { projection }).sort({ updatedAt: -1, _id: -1 })
+        collection.find(filter, { projection }).sort({ [sortBy]: direction, _id: direction })
           .skip((page - 1) * PAGE_SIZE).limit(PAGE_SIZE).toArray(),
         collection.countDocuments(filter),
       ]);
