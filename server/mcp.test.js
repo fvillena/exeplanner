@@ -111,6 +111,103 @@ const preview = async (client, prescriber, value, expectedRevision) => {
   return call(client, "preview_plan_update", { prescriber, plan: value, expectedRevision: expectedRevision ?? read.revision ?? "0".repeat(64) });
 };
 
+test("requisitos publican esquema completo, entrevista y dosis sin acceder a la base", async (t) => {
+  const { connect } = await setup(t, { getPlans: () => { throw new Error("No debe consultar planes"); } });
+  const client = await connect();
+  const tools = (await client.listTools()).tools;
+  for (const name of ["get_plan_requirements", "review_plan_completeness"]) {
+    assert.equal(tools.find((tool) => tool.name === name).annotations.readOnlyHint, true);
+  }
+  assert.match(client.getInstructions(), /get_plan_requirements/);
+  const requirements = await call(client, "get_plan_requirements", {});
+  assert.equal(requirements.isError, false);
+  assert.equal(requirements.fields.length, 11);
+  for (const name of ["age", "sex", "weight", "height", "bodyFat", "injuries", "medicalNotes", "caseDescription", "goal"]) {
+    const field = requirements.fields.find(({ path }) => path === `studentProfile.${name}`);
+    assert.ok(field.question);
+    assert.ok(requirements.planSchema.properties.studentProfile.properties[name].description);
+    assert.ok(tools.find((tool) => tool.name === "create_plan").inputSchema.properties.plan.properties.studentProfile.properties[name].description);
+  }
+  assert.match(requirements.planSchema.properties.studentProfile.properties.weight.description, /no 90 kg/);
+  assert.match(requirements.guidance, /No confundir ficha revisada con aptitud medica/);
+  assert.deepEqual(requirements.exerciseRequirements.cardio.notApplicable, ["sets", "reps", "load", "rest"]);
+  assert.ok(requirements.planSchema.properties.sessions.items.properties.exercises.items.properties.plan.items.properties.rest.description);
+  assert.equal((await call(client, "review_plan_completeness", { plan: { version: 2 } })).isError, false);
+});
+
+test("revision de entrevista acepta borradores y resoluciones explicitas sin escribir", async (t) => {
+  const { connect, docs } = await setup(t);
+  const client = await connect();
+  const draft = { version: 2, studentProfile: { goal: "Bajar de peso" } };
+  const result = await call(client, "review_plan_completeness", { plan: draft });
+  assert.equal(result.isError, false);
+  assert.equal(result.interviewReviewed, false);
+  assert.equal(result.pendingFields.length, 10);
+  assert.ok(result.pendingFields.includes("studentProfile.sex"));
+  assert.ok(result.pendingFields.includes("studentProfile.bodyFat"));
+  assert.ok(result.pendingFields.includes("studentProfile.injuries"));
+  assert.ok(!result.pendingFields.includes("studentProfile.goal"));
+  const fieldResolutions = Object.fromEntries(result.pendingFields.map((path) => [path, path === "studentProfile.sex" ? "declined" : "unknown"]));
+  const resolved = await call(client, "review_plan_completeness", { plan: { ...draft, sessions: [] }, fieldResolutions });
+  assert.equal(resolved.interviewReviewed, true);
+  assert.deepEqual(resolved.pendingFields, []);
+  assert.equal(resolved.fields.find(({ path }) => path === "studentProfile.sex").status, "declined");
+  assert.equal(resolved.fields.find(({ path }) => path === "studentProfile.bodyFat").status, "unknown");
+  assert.equal((await call(client, "review_plan_completeness", { plan: draft })).interviewReviewed, false);
+  for (const args of [
+    { plan: draft, fieldResolutions: { "studentProfile.sex": "provided" } },
+    { plan: draft, fieldResolutions: { "studentProfile.fake": "unknown" } },
+    { plan: { ...draft, fieldResolutions } },
+    { plan: { ...draft, studentProfile: { age: 32 } } },
+  ]) assert.equal((await call(client, "review_plan_completeness", args)).code, "INVALID_INPUT");
+  assert.deepEqual(docs, []);
+});
+
+test("revision senala formatos y dosis aplicables sin confundir vacios con problemas clinicos", async (t) => {
+  const { connect } = await setup(t);
+  const client = await connect();
+  const draft = plan();
+  draft.studentProfile = { age: "32 anos", weight: "90 kg", height: "179 cm", bodyFat: "101", sex: "Masculino" };
+  draft.sessions[0].exercises = [
+    { id: 1, name: "Caminar", type: "cardio", description: "Caminar en plano", plan: [{ week: 1, metric: "30 minutos", intensity: "Conversacional" }] },
+    { id: 2, name: "Movilidad", type: "mobility", description: "Mover despacio", plan: [{ week: 1, metric: "5 minutos", intensity: "Suave" }] },
+    { id: 3, name: "Remo", plan: [{ week: 1 }] },
+  ];
+  const result = await call(client, "review_plan_completeness", { plan: draft });
+  assert.equal(result.warnings.filter(({ code }) => code === "PROFILE_NUMBER_FORMAT").length, 4);
+  assert.equal(result.warnings.filter(({ code }) => code === "EXERCISE_DOSE_MISSING").length, 4);
+  assert.ok(result.warnings.filter(({ code }) => code.startsWith("EXERCISE_")).every(({ path }) => path.startsWith("sessions[0].exercises[2]")));
+  draft.studentProfile = { age: "32", weight: "90", height: "179", bodyFat: "24.5", sex: "Masculino" };
+  const valid = await call(client, "review_plan_completeness", { plan: draft, fieldResolutions: { "studentProfile.sex": "declined" } });
+  assert.equal(valid.warnings.some(({ code }) => code === "PROFILE_NUMBER_FORMAT"), false);
+  assert.equal(valid.fields.find(({ path }) => path === "studentProfile.sex").status, "provided");
+});
+
+test("completitud acompana lecturas y escrituras parciales sin persistir estados ni cambiar revisiones", async (t) => {
+  const { connect, docs } = await setup(t);
+  const client = await connect();
+  const created = await create(client);
+  assert.equal(created.completeness.interviewReviewed, false);
+  assert.ok(created.completeness.pendingFields.includes("studentProfile.bodyFat"));
+  const before = structuredClone(docs[0]);
+  const read = await call(client, "get_plan", { prescriber: created.studentUrl });
+  assert.deepEqual(read.completeness, created.completeness);
+  assert.equal(read.revision, created.revision);
+  assert.deepEqual(docs[0], before);
+  const candidate = structuredClone(read.prescribedPlan);
+  candidate.studentProfile.injuries = "Molestias al subir y bajar escaleras; caminar en plano no molesta";
+  const approval = await preview(client, created.prescriberUrl, candidate);
+  assert.ok(!approval.completeness.pendingFields.includes("studentProfile.injuries"));
+  assert.deepEqual(docs[0], before);
+  const updated = await call(client, "update_plan", { prescriber: created.prescriberUrl, plan: candidate, approvalToken: approval.approvalToken });
+  assert.equal(updated.isError, false);
+  assert.deepEqual(updated.completeness, approval.completeness);
+  assert.equal(docs[0].completeness, undefined);
+  assert.equal(docs[0].fieldResolutions, undefined);
+  assert.equal(docs[0].prescribedPlan.completeness, undefined);
+  assert.equal(docs[0].prescribedPlan.fieldResolutions, undefined);
+});
+
 test("biblioteca MCP busca, pagina y lee definiciones locales sin modificar planes", async (t) => {
   const { connect, docs } = await setup(t);
   const client = await connect();
@@ -308,7 +405,7 @@ test("MCP exige cabecera por peticion, Host y Origin seguros y limita metodos/cu
   assert.equal((await request({ method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ x: "x".repeat(2100000) }) })).status, 413);
   const client = await connect();
   const tools = (await client.listTools()).tools;
-  assert.deepEqual(tools.map((tool) => tool.name).sort(), ["create_plan", "get_exercise", "get_plan", "list_plans", "preview_plan_update", "search_exercises", "update_plan"]);
+  assert.deepEqual(tools.map((tool) => tool.name).sort(), ["create_plan", "get_exercise", "get_plan", "get_plan_requirements", "list_plans", "preview_plan_update", "review_plan_completeness", "search_exercises", "update_plan"]);
   for (const name of ["search_exercises", "get_exercise"]) {
     assert.equal(tools.find((tool) => tool.name === name).annotations.readOnlyHint, true);
   }
