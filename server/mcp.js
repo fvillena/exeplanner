@@ -33,11 +33,11 @@ const weeklySchema = z.object({
   week: id.describe("Numero de semana; las mismas semanas en todos los ejercicios"),
   sets: text(200).describe("Series para fuerza; vacio si no aplica"),
   reps: text(200).describe("Repeticiones para fuerza; vacio si no aplica"),
-  load: text(200).describe("Carga o criterio para elegirla; sin peso si corresponde, nunca inventar kg"),
+  load: text(200).describe("Carga en texto corto, por ejemplo 10 kg, Ligera, Peso corporal, Sin peso o RIR 3; nunca inventar kg. Poner criterios de eleccion, explicaciones y condiciones extensas en notes, no en load"),
   rest: text(200).describe("Descanso en segundos, por ejemplo 60 o 60-90; vacio si no aplica"),
   metric: text(200).describe("Dosis de cardio o movilidad con unidades, por ejemplo 30 minutos o 3 x 30 segundos; no exigida para fuerza"),
   intensity: text(200).describe("Criterio de esfuerzo comprensible, por ejemplo ritmo conversacional; completar cuando aplique"),
-  notes: text().describe("Progresion, adaptaciones y condiciones de tolerancia especificas de la semana"),
+  notes: text().describe("Indicaciones adicionales del ejercicio para esa semana: tecnica, ritmo, respiracion, progresion, adaptaciones, precauciones y condiciones de tolerancia. Tambien puede ampliar la carga o sus criterios de eleccion, pero no se limita a ella. Usar para explicaciones extensas y mantener load corto"),
 }).strict();
 const planSchema = z.object({
   version: z.literal(2), name: text(256).describe("Nombre de la planificacion"), student: text(256).describe("Nombre del estudiante confirmado por el usuario"),

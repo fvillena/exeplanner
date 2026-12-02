@@ -132,6 +132,15 @@ test("requisitos publican esquema completo, entrevista y dosis sin acceder a la 
   assert.match(requirements.guidance, /No confundir ficha revisada con aptitud medica/);
   assert.deepEqual(requirements.exerciseRequirements.cardio.notApplicable, ["sets", "reps", "load", "rest"]);
   assert.ok(requirements.planSchema.properties.sessions.items.properties.exercises.items.properties.plan.items.properties.rest.description);
+  const weekly = requirements.planSchema.properties.sessions.items.properties.exercises.items.properties.plan.items.properties;
+  assert.match(weekly.load.description, /texto corto/);
+  assert.match(weekly.load.description, /extensas en notes/);
+  assert.match(weekly.notes.description, /mantener load corto/);
+  for (const name of ["create_plan", "preview_plan_update", "update_plan", "review_plan_completeness"]) {
+    const dose = tools.find((tool) => tool.name === name).inputSchema.properties.plan.properties.sessions.items.properties.exercises.items.properties.plan.items.properties;
+    assert.equal(dose.load.description, weekly.load.description);
+    assert.equal(dose.notes.description, weekly.notes.description);
+  }
   assert.equal((await call(client, "review_plan_completeness", { plan: { version: 2 } })).isError, false);
 });
 
