@@ -107,6 +107,64 @@ const call = async (client, name, args) => {
 const create = (client, value = plan()) => call(client, "create_plan", { plan: value });
 const preview = (client, prescriber, value) => call(client, "preview_plan_update", { prescriber, plan: value });
 
+test("biblioteca MCP busca, pagina y lee definiciones locales sin modificar planes", async (t) => {
+  const { connect, docs } = await setup(t);
+  const client = await connect();
+  const catalog = JSON.parse(await readFile(new URL("../src/data/exercises.json", import.meta.url), "utf8"));
+  const first = await call(client, "search_exercises", {});
+  assert.equal(first.isError, false);
+  assert.equal(first.total, catalog.length);
+  assert.equal(first.exercises.length, 25);
+  assert.equal(first.pages, Math.ceil(catalog.length / 25));
+  assert.equal(first.filterOptions.category.length, 10);
+  assert.equal(first.filterOptions.equipment.length, 28);
+  assert.ok(first.attribution.licenseText.includes("MIT"));
+  assert.match(first.attribution.media.license, /separate license/);
+  assert.equal(first.exercises[0].name, catalog[0].name);
+  assert.equal(first.exercises[0].description, catalog[0].description);
+  assert.equal(first.exercises[0].gif_path, undefined);
+  const second = await call(client, "search_exercises", { page: 2 });
+  assert.equal(new Set([...first.exercises, ...second.exercises].map((exercise) => exercise.id)).size, 50);
+  const filters = { category: "upper legs", equipment: "dumbbell", target: "glutes" };
+  const filtered = await call(client, "search_exercises", filters);
+  const expected = catalog.filter((exercise) => Object.entries(filters).every(([field, value]) => exercise[field] === value));
+  assert.equal(filtered.total, expected.length);
+  assert.ok(filtered.total > 0);
+  assert.deepEqual(filtered.exercises.map((exercise) => exercise.id), expected.slice(0, 25).map((exercise) => exercise.id));
+  const spanish = await call(client, "search_exercises", { query: "GL\u00daTEOS mancuerna", ...filters });
+  assert.equal(spanish.total, expected.length);
+  const details = await call(client, "get_exercise", { id: catalog[0].id });
+  assert.equal(details.exercise.id, "0001");
+  assert.deepEqual(details.exercise, first.exercises[0]);
+  const cardio = await call(client, "search_exercises", { category: "cardio" });
+  assert.ok(cardio.exercises.every((exercise) => exercise.type === "cardio"));
+  assert.equal((await call(client, "get_exercise", { id: "does-not-exist" })).code, "NOT_FOUND");
+  for (const args of [{ category: "invalid" }, { equipment: "invalid" }, { target: "invalid" }, { page: 0 }, { query: "x".repeat(201) }]) {
+    assert.equal((await call(client, "search_exercises", args)).isError, true);
+  }
+  const empty = await call(client, "search_exercises", { query: "no-such-exercise-xyz" });
+  assert.equal(empty.total, 0);
+  assert.deepEqual(empty.exercises, []);
+  assert.deepEqual((await call(client, "search_exercises", { page: first.pages + 1 })).exercises, []);
+  assert.equal(docs.length, 0);
+});
+
+test("biblioteca permite copiar una definicion a un plan sin alterar el catalogo", async (t) => {
+  const { connect, docs } = await setup(t);
+  const client = await connect();
+  const definition = await call(client, "get_exercise", { id: "0001" });
+  const exercise = definition.exercise;
+  const candidate = plan();
+  candidate.sessions[0].exercises.push({ id: 4, name: exercise.name, description: exercise.description,
+    type: exercise.type, plan: [{ week: 1, sets: "3" }, { week: 2, sets: "4" }],
+  });
+  const created = await create(client, candidate);
+  assert.equal(created.isError, false);
+  assert.equal(docs[0].prescribedPlan.sessions[0].exercises[2].id, 4);
+  assert.equal(docs[0].prescribedPlan.sessions[0].exercises[2].name, exercise.name);
+  assert.deepEqual(await call(client, "get_exercise", { id: "0001" }), definition);
+});
+
 test("listado global filtra antes de paginar y revela solo el enlace estudiante autorizado", async (t) => {
   const { connect, docs, collection } = await setup(t);
   const client = await connect();
@@ -246,7 +304,10 @@ test("MCP exige cabecera por peticion, Host y Origin seguros y limita metodos/cu
   assert.equal((await request({ method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ x: "x".repeat(2100000) }) })).status, 413);
   const client = await connect();
   const tools = (await client.listTools()).tools;
-  assert.deepEqual(tools.map((tool) => tool.name).sort(), ["create_plan", "get_plan", "list_plans", "preview_plan_update", "update_plan"]);
+  assert.deepEqual(tools.map((tool) => tool.name).sort(), ["create_plan", "get_exercise", "get_plan", "list_plans", "preview_plan_update", "search_exercises", "update_plan"]);
+  for (const name of ["search_exercises", "get_exercise"]) {
+    assert.equal(tools.find((tool) => tool.name === name).annotations.readOnlyHint, true);
+  }
   assert.equal(tools.find((tool) => tool.name === "list_plans").annotations.readOnlyHint, true);
   const listing = tools.find((tool) => tool.name === "list_plans");
   for (const guidance of ["substrings literales continuos", "sin distinguir mayusculas ni acentos", "Juan Alberto Perez", "pedir confirmacion", "mismos filtros"]) {

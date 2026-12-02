@@ -6,6 +6,8 @@ COPY package*.json ./
 RUN npm ci --omit=dev
 
 COPY server ./server
+COPY src/exercise-library.js ./src/exercise-library.js
+COPY src/data/exercises.json src/data/exercises-source.json src/data/exercises.LICENSE.txt ./src/data/
 
 ENV NODE_ENV=production
 ENV PORT=3001

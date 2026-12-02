@@ -4,6 +4,7 @@ import rateLimit from "express-rate-limit";
 import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { loadServerExerciseLibrary, filterLibrary, libraryLabel } from "./exercise-library.js";
 
 const text = (max = 10000) => z.string().max(max).default("");
 const id = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
@@ -208,6 +209,35 @@ export function createMcpRouter({ getPlans, apiKey, publicOrigin, now = Date.now
         }
       });
     };
+    const libraryExercise = (record) => ({
+      id: record.id, name: record.name, description: record.description,
+      category: record.category, categoryLabel: libraryLabel(record.category),
+      equipment: record.equipment, equipmentLabel: libraryLabel(record.equipment),
+      target: record.target, targetLabel: libraryLabel(record.target),
+      type: record.category === "cardio" ? "cardio" : "strength",
+    });
+    register("search_exercises", "Consultar la biblioteca local de ejercicios sin modificar planes. Busca todas las palabras de query en nombres originales, instrucciones en espanol y etiquetas de region, equipo y musculo en ingles/espanol; ignora mayusculas, acentos y n/ene con tilde. No traduce automaticamente nombres ni usa sinonimos. category, equipment y target son filtros exactos por los valores de filterOptions devueltos y se combinan con AND. Sin filtros devuelve la primera pagina y las opciones disponibles. Resultados completos de 25 por pagina; usar get_exercise con el ID de catalogo para recuperar una definicion. Para copiar a un plan, asignar ID local entero nuevo sin colision, conservar IDs existentes, adaptar las semanas y dosis y usar preview_plan_update/update_plan con enlace de prescriptor del destino. Nunca usar el ID de catalogo como ID local ni copiar medios al plan/PDF. La consulta no escribe ni anade ejercicios automaticamente.", {
+      query: z.string().max(200).default(""), category: z.string().max(100).default(""),
+      equipment: z.string().max(100).default(""), target: z.string().max(100).default(""),
+      page: z.number().int().positive().max(Math.floor(Number.MAX_SAFE_INTEGER / 25)).default(1),
+    }, true, async ({ query, category, equipment, target, page }) => {
+      const { exercises, options, attribution } = await loadServerExerciseLibrary();
+      for (const [field, value] of Object.entries({ category, equipment, target })) {
+        if (value && !options[field].some((option) => option.value === value)) fail("INVALID_INPUT", "Filtro de biblioteca no valido; usa los valores de filterOptions");
+      }
+      const matches = filterLibrary(exercises, query, category, equipment, target);
+      return { exercises: matches.slice((page - 1) * 25, page * 25).map(libraryExercise), page,
+        total: matches.length, pages: Math.ceil(matches.length / 25), filterOptions: options, attribution,
+      };
+    });
+    register("get_exercise", "Leer la definicion completa de un ejercicio de biblioteca por ID de catalogo (cadena, conserva ceros iniciales). No lee IDs locales de planes ni modifica nada. Incluye instrucciones originales en espanol y atribucion; los medios tienen licencia separada y no se incorporan a planes/PDF. Para anadirlo a un plan crear una copia editable con ID local entero nuevo, prescripciones por semana y aprobacion de actualizacion del destino.", {
+      id: z.string().min(1).max(100).describe("ID de catalogo devuelto por search_exercises, por ejemplo 0001"),
+    }, true, async ({ id }) => {
+      const { exercises, attribution } = await loadServerExerciseLibrary();
+      const record = exercises.find((exercise) => exercise.id === id);
+      if (!record) fail("NOT_FOUND", "Ejercicio de biblioteca no encontrado");
+      return { exercise: libraryExercise(record), attribution };
+    });
     register("list_plans", "Buscar o listar todas las planificaciones sin modificarlas. Filtrar student para peticiones como 'todos los planes de Juan Perez'; name filtra el nombre del plan. Ambos filtros buscan substrings literales continuos sin distinguir mayusculas ni acentos en vocales y consideran n y \u00f1 equivalentes; no son busquedas difusas ni por palabras separadas. 'juan perez' no encuentra 'Juan Alberto Perez'; 'perez' encuentra 'Juan Alberto Perez', 'Juan Perez Martinez' y 'Juan P\u00e9rez'; 'munoz' encuentra 'Mu\u00f1oz'. Para nombres con variantes, buscar por un apellido o fragmento suficientemente especifico y, si procede, ampliar el fragmento. No es necesario repetir la busqueda cambiando acentos o n/\u00f1. Revisar y filtrar los candidatos, sin asumir que nombres parecidos son la misma persona. Si hay ambiguedad, mostrar los candidatos y pedir confirmacion antes de atribuirlos a una persona, copiar datos o modificar planes. Los filtros student y name se combinan con AND; para buscar una persona en todos sus planes, dejar name vacio. Devuelve ID, nombre, estudiante, fechas y studentUrl para leer el contenido con get_plan pasando ese enlace en prescriber. Nunca devuelve enlaces de prescriptor. El enlace estudiante es secreto y tambien permite registrar ejecuciones desde la web, pero no editar prescripciones mediante MCP. Paginas de 25, ordenadas por ultima actualizacion descendente. Para obtener todos los resultados, consultar las paginas restantes hasta pages con los mismos filtros; no declarar que no hay resultados o que la lista esta completa sin revisar las variantes y paginas pertinentes. El listado no es un snapshot entre peticiones.", {
       student: z.string().max(200).default("").describe("Substring literal continuo del nombre del estudiante, por ejemplo 'perez' o 'munoz'. Ignora mayusculas y acentos en vocales; n y \u00f1 son equivalentes. Un nombre completo puede omitir coincidencias con segundos nombres; confirmar identidades ambiguas."),
       name: z.string().max(200).default("").describe("Substring literal continuo del nombre de la planificacion, no del estudiante. Ignora mayusculas y acentos en vocales; n y \u00f1 son equivalentes. Se combina con student mediante AND. Dejar vacio para buscar todos los planes de una persona."),
