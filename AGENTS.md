@@ -16,6 +16,21 @@
 - `example.json` y `example2.json` son planes importables. `example2.json` incluye una descripcion extensa en "Sentadilla a caja" para probar el resumen expandible.
 - `TODO.md` contiene las tareas funcionales. Revisar su estado actual antes de elegir la siguiente.
 
+## MCP remoto
+
+- `/api/mcp`, implementado en `server/mcp.js`, usa Streamable HTTP sin estado. Requiere la cabecera `x-api-key` con una clave dedicada `MCP_API_KEY`; sin clave configurada, el acceso MCP queda deshabilitado. No usa OAuth ni credenciales de administrador.
+- Herramientas: `create_plan`, `get_plan`, `preview_plan_update` y `update_plan`. El acceso a un plan existente requiere su enlace de prescriptor, no acceso a `/admin`; el enlace de estudiante no concede edicion.
+- Antes de actualizar, obtener una preview firmada con `preview_plan_update`, valida durante 10 minutos, y usarla en `update_plan`. Si implica perdida de datos, exigir confirmacion explicita del usuario y `confirmDataLoss`; no confirmar automaticamente.
+- MCP no cambia el esquema persistido de los planes. Conservar IDs, ejecuciones y fechas segun los invariantes existentes. Limitacion: pestanas antiguas del editor que usan REST pueden sobrescribir posteriormente los cambios MCP; recargar antes de seguir editando.
+- Configuracion solo del backend: `MCP_API_KEY` y `APP_ORIGIN`, ambas pasadas por Compose. `APP_ORIGIN` debe ser el origen publico HTTPS completo. Generar una clave de 32 bytes con `node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"`. Nunca exponer la clave con variables `VITE_`, en el frontend, en URLs ni en el repositorio.
+
+Para Claude Desktop:
+
+1. Publicar el servicio tras un proxy HTTPS en el puerto publico 443, con `/api/mcp` accesible y `APP_ORIGIN` configurado con ese origen publico.
+2. En la configuracion de conectores de Claude Desktop, anadir un conector remoto con URL `https://<dominio-publico>/api/mcp`, usando Streamable HTTP.
+3. Configurar la cabecera personalizada `x-api-key` con el valor de `MCP_API_KEY`, sin OAuth. La version o cliente utilizado debe permitir cabeceras personalizadas; si no las admite, este conector no es compatible directamente. No poner la clave en la URL ni sustituirla por credenciales admin.
+4. Para consultar o editar un plan existente, proporcionar su enlace de prescriptor. Revisar la preview y confirmar cualquier perdida de datos antes de actualizar.
+
 ## Invariantes de datos y comportamiento
 
 - El editor usa `weeks/days/exercises`. La API y los JSON importados/exportados usan `sessions`, con un array `plan` de prescripciones semanales por ejercicio.
@@ -56,6 +71,7 @@ curl.exe --fail -s http://localhost:8080/api/health
 
 - Las pruebas actuales estan en `src/autosave.test.js`: cubren guardado automatico, reordenacion, controles de arrastre/teclado y descripciones expandibles. Usan un arnes de componentes con API y DOM simulados, no un navegador real ni MongoDB.
 - `npm.cmd test` tambien ejecuta `server/admin.test.js`, con peticiones HTTP y una coleccion MongoDB simulada para autenticacion, proteccion de acceso y paginacion; el arnes frontend cubre login, listado, paginacion, logout y caducidad.
+- `npm test` (en PowerShell, `npm.cmd test`) ejecuta tambien `server/mcp.test.js`, con cliente MCP oficial sobre HTTP y MongoDB simulado, para verificar acceso, herramientas, confirmaciones y conflictos.
 - Tras reconstruir Docker, verificar que `/` referencia los assets de la nueva compilacion y que `/api/health` devuelve `ok: true` y `database: true`.
 - Una pestana ya abierta necesita recargarse; usar Ctrl+F5 si conserva recursos anteriores.
 - Para probar la descripcion extensa, importar el `example2.json` actualizado y abrir el enlace del estudiante. Cambiar el JSON de ejemplo no modifica planes ya guardados.

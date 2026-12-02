@@ -6,6 +6,7 @@ import helmet from "helmet";
 import rateLimit from "express-rate-limit";
 import { MongoClient } from "mongodb";
 import { createAdminRouter } from "./admin.js";
+import { createMcpRouter } from "./mcp.js";
 
 const app = express();
 const port = Number(process.env.PORT || 3001);
@@ -14,6 +15,11 @@ const client = new MongoClient(mongoUri, { serverSelectionTimeoutMS: 5000 });
 let plans;
 
 app.use(helmet());
+app.use("/api/mcp", createMcpRouter({
+  getPlans: () => plans,
+  apiKey: process.env.MCP_API_KEY,
+  publicOrigin: process.env.APP_ORIGIN,
+}));
 app.use("/api/admin", createAdminRouter({
   getPlans: () => plans,
   username: process.env.ADMIN_USERNAME,

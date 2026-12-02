@@ -1,0 +1,273 @@
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { readFile } from "node:fs/promises";
+import { request as httpRequest } from "node:http";
+import { isDeepStrictEqual } from "node:util";
+import test from "node:test";
+import express from "express";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { createMcpRouter } from "./mcp.js";
+
+const key = "mcp-test-key-not-a-real-secret-123456789";
+const origin = "https://planner.example.com";
+const plan = () => ({ version: 2, name: "Prueba", sessions: [{ id: 1, name: "Sesion", exercises: [
+  { id: 2, name: "Sentadilla", plan: [{ week: 1, sets: "3" }, { week: 2, sets: "4" }] },
+  { id: 3, name: "Remo", plan: [{ week: 1 }, { week: 2 }] },
+] }] });
+
+async function setup(t, options = {}) {
+  const docs = [];
+  const collection = {
+    async findOne(filter) { return structuredClone(docs.find((doc) => doc.prescriberToken === filter.prescriberToken) || null); },
+    async insertOne(doc) {
+      const saved = structuredClone({ ...doc, _id: `plan-${docs.length + 1}` });
+      docs.push(saved);
+      return { insertedId: saved._id };
+    },
+    async updateOne(filter, update) {
+      collection.beforeUpdate?.();
+      const doc = docs.find((doc) => Object.entries(filter).every(([field, condition]) => {
+        if (condition && typeof condition === "object") {
+          return (!Object.hasOwn(condition, "$exists") || Object.hasOwn(doc, field) === condition.$exists) &&
+            (!Object.hasOwn(condition, "$eq") || isDeepStrictEqual(doc[field], condition.$eq));
+        }
+        return doc[field] === condition;
+      }));
+      if (!doc) return { matchedCount: 0 };
+      Object.assign(doc, structuredClone(update.$set));
+      return { matchedCount: 1 };
+    },
+  };
+  let clock = Date.now();
+  const app = express();
+  app.use("/api/mcp", createMcpRouter({ getPlans: () => collection, apiKey: key, publicOrigin: origin, now: () => clock, ...options }));
+  const server = app.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const url = `http://127.0.0.1:${server.address().port}/api/mcp`;
+  const clients = [];
+  t.after(async () => {
+    await Promise.all(clients.map((client) => client.close()));
+    await new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); });
+  });
+  const headers = { "x-api-key": key, host: new URL(origin).host };
+  // Node fetch may replace Host; use HTTP directly to model the preserving proxy.
+  const httpFetch = (input, init = {}) => new Promise((resolve, reject) => {
+    const req = httpRequest(String(input), { method: init.method, headers: Object.fromEntries(new Headers(init.headers)) }, (res) => {
+      const chunks = [];
+      res.on("data", (chunk) => chunks.push(chunk));
+      res.on("error", reject);
+      res.on("end", () => resolve(new Response([204, 205, 304].includes(res.statusCode) ? null : Buffer.concat(chunks), {
+        status: res.statusCode, headers: res.headers,
+      })));
+    });
+    req.on("error", reject);
+    req.end(init.body);
+  });
+  const request = (init = {}) => httpFetch(url, { ...init, headers: { ...headers, ...init.headers } });
+  const connect = async (authKey = key) => {
+    const client = new Client({ name: "exeplanner-test", version: "1.0.0" });
+    clients.push(client);
+    await client.connect(new StreamableHTTPClientTransport(new URL(url), { requestInit: { headers: { ...headers, "x-api-key": authKey } }, fetch: httpFetch }));
+    return client;
+  };
+  return { docs, collection, request, connect, advance: (ms) => { clock += ms; } };
+}
+
+const call = async (client, name, args) => {
+  const response = await client.callTool({ name, arguments: args });
+  return { ...JSON.parse(response.content[0].text), isError: Boolean(response.isError) };
+};
+const create = (client, value = plan()) => call(client, "create_plan", { plan: value });
+const preview = (client, prescriber, value) => call(client, "preview_plan_update", { prescriber, plan: value });
+
+test("MCP deshabilitado sin clave y configuracion invalida falla cerrada", async (t) => {
+  const { request } = await setup(t, { apiKey: "" });
+  const response = await request();
+  assert.equal(response.status, 404);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  for (const publicOrigin of [undefined, "http://external.example", `${origin}/ruta`, `${origin}?key=x`, "https://user:pass@example.com"]) {
+    assert.throws(() => createMcpRouter({ getPlans: () => null, apiKey: key, publicOrigin }));
+  }
+  assert.throws(() => createMcpRouter({ apiKey: "corta", publicOrigin: origin }));
+});
+
+test("MCP exige cabecera por peticion, Host y Origin seguros y limita metodos/cuerpos", async (t) => {
+  const { request, connect } = await setup(t);
+  for (const supplied of ["", "incorrecta"]) {
+    const response = await request({ method: "POST", headers: { "x-api-key": supplied } });
+    assert.equal(response.status, 401);
+    assert.equal(response.headers.get("access-control-allow-origin"), null);
+  }
+  for (const headers of [{ host: "evil.example" }, { origin: "https://evil.example" }, { origin: "null" }]) {
+    assert.equal((await request({ headers })).status, 403);
+  }
+  for (const method of ["GET", "DELETE", "PUT"]) assert.equal((await request({ method })).status, 405);
+  assert.equal((await request({ headers: { origin }, method: "GET" })).status, 405);
+  assert.equal((await request({ method: "POST", headers: { "content-type": "application/json" }, body: "{" })).status, 400);
+  const invalidEnvelope = await request({ method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+    body: JSON.stringify({ jsonrpc: "1.0", id: 7, method: "tools/call", params: { name: "create_plan", arguments: {} } }),
+  });
+  const protocolError = await invalidEnvelope.json();
+  assert.ok(protocolError.error);
+  assert.equal(protocolError.result, undefined);
+  assert.equal((await request({ method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ x: "x".repeat(2100000) }) })).status, 413);
+  const client = await connect();
+  const tools = (await client.listTools()).tools;
+  assert.deepEqual(tools.map((tool) => tool.name).sort(), ["create_plan", "get_plan", "preview_plan_update", "update_plan"]);
+  assert.equal(tools.find((tool) => tool.name === "get_plan").annotations.readOnlyHint, true);
+  assert.equal(tools.find((tool) => tool.name === "update_plan").annotations.destructiveHint, true);
+  assert.equal((await request()).status, 405);
+});
+
+test("MCP limita solicitudes y sanea errores de base de datos", async (t) => {
+  await t.test("limite", async (t) => {
+    const { request } = await setup(t, { requestLimit: 1 });
+    assert.equal((await request()).status, 405);
+    assert.equal((await request()).status, 429);
+  });
+  await t.test("error interno", async (t) => {
+    const { connect, collection } = await setup(t);
+    collection.insertOne = () => { throw new Error("mongodb://secret-password@host"); };
+    const result = await create(await connect());
+    assert.equal(result.code, "INTERNAL_ERROR");
+    assert.doesNotMatch(JSON.stringify(result), /secret-password|mongodb/);
+  });
+});
+
+test("crear/consultar conserva esquema publico y restringe acceso a enlaces prescriptor", async (t) => {
+  const { connect, docs } = await setup(t);
+  const client = await connect();
+  const example = JSON.parse(await readFile(new URL("../example.json", import.meta.url), "utf8"));
+  const created = await create(client, example);
+  assert.equal(created.isError, false);
+  assert.match(created.prescriberUrl, /^https:\/\/planner.example.com\/p\/[\w-]{12}$/);
+  assert.equal(docs[0].prescribedPlan.version, 2);
+  assert.equal(Object.hasOwn(docs[0], "revision"), false);
+  const got = await call(client, "get_plan", { prescriber: created.prescriberUrl });
+  assert.equal(got.prescribedPlan.name, example.name);
+  assert.equal(got.revision, created.revision);
+  assert.equal(got.execution, undefined);
+  for (const prescriber of [created.studentUrl, docs[0].studentToken, created.id, created.prescriberUrl.replace("planner.example.com", "evil.example"), `${created.prescriberUrl}?key=secret`]) {
+    assert.equal((await call(client, "get_plan", { prescriber })).isError, true);
+  }
+  const second = await create(client);
+  assert.notEqual(second.prescriberUrl, created.prescriberUrl);
+  assert.equal((await call(client, "get_plan", { prescriber: second.prescriberUrl })).id, second.id);
+});
+
+test("validacion rechaza estructuras, fechas, duplicados y semanas inconsistentes", async (t) => {
+  const { connect, docs } = await setup(t);
+  const client = await connect();
+  const mutations = [
+    (p) => { p.unknown = "secret-marker"; },
+    (p) => { p.startDate = "2026-02-30"; },
+    (p) => { p.name = "x".repeat(257); },
+    (p) => { p.student = {}; },
+    (p) => { p.sessions.push(structuredClone(p.sessions[0])); },
+    (p) => { p.sessions[0].exercises[1].id = 2; },
+    (p) => { p.sessions[0].exercises[0].plan[1].week = 1; },
+    (p) => { p.sessions[0].exercises[0].plan.pop(); },
+    (p) => { p.sessions[0].id = -1; },
+    (p) => { p.sessions[0].exercises = []; },
+    (p) => { p.sessions[0].exercises[0].plan = Array.from({ length: 53 }, (_, index) => ({ week: index + 1 })); },
+  ];
+  for (const mutate of mutations) {
+    const value = plan(); mutate(value);
+    const result = await create(client, value);
+    assert.equal(result.isError, true, JSON.stringify(value));
+    assert.doesNotMatch(JSON.stringify(result), /secret-marker/);
+  }
+  assert.equal(docs.length, 0);
+});
+
+test("preview no escribe, reordenar preserva IDs/dosis/ejecuciones y aprobacion no se reutiliza", async (t) => {
+  const { connect, docs } = await setup(t);
+  const client = await connect();
+  const created = await create(client);
+  docs[0].execution = { "1:1:2": { sets: "5" } };
+  docs[0].sessionDates = { "1:1": "2026-12-01" };
+  const value = plan(); value.sessions[0].exercises.reverse();
+  const before = structuredClone(docs[0]);
+  const approval = await preview(client, created.prescriberUrl, value);
+  assert.deepEqual(docs[0], before);
+  assert.equal(approval.impact.requiresDataLossConfirmation, false);
+  const args = { prescriber: created.prescriberUrl, plan: value, approvalToken: approval.approvalToken };
+  const result = await call(client, "update_plan", args);
+  assert.equal(result.isError, false);
+  assert.deepEqual(docs[0].execution, before.execution);
+  assert.deepEqual(docs[0].sessionDates, before.sessionDates);
+  assert.deepEqual(docs[0].prescribedPlan.sessions[0].exercises.map((e) => e.id), [3, 2]);
+  assert.equal(docs[0].prescribedPlan.sessions[0].exercises[1].plan[1].sets, "4");
+  assert.equal((await call(client, "update_plan", args)).code, "CONFLICT");
+});
+
+test("borrado de semanas requiere confirmacion y elimina solo registros afectados", async (t) => {
+  const { connect, docs } = await setup(t);
+  const client = await connect();
+  const created = await create(client);
+  docs[0].execution = { "1:1:2": { reps: "10" }, "2:1:2": { sets: "5" } };
+  docs[0].sessionDates = { "1:1": "2026-12-01", "2:1": "2026-12-02" };
+  const value = plan(); value.sessions[0].exercises.forEach((e) => e.plan.pop());
+  const approval = await preview(client, created.prescriberUrl, value);
+  assert.deepEqual(approval.impact.removedExecutionKeys, ["2:1:2"]);
+  assert.deepEqual(approval.impact.removedSessionDateKeys, ["2:1"]);
+  const args = { prescriber: created.prescriberUrl, plan: value, approvalToken: approval.approvalToken };
+  assert.equal((await call(client, "update_plan", args)).code, "CONFIRMATION_REQUIRED");
+  assert.equal((await call(client, "update_plan", { ...args, confirmDataLoss: true })).isError, false);
+  assert.deepEqual(docs[0].execution, { "1:1:2": { reps: "10" } });
+  assert.deepEqual(docs[0].sessionDates, { "1:1": "2026-12-01" });
+});
+
+test("aprobacion ligada al candidato, plan, firma, caducidad y estado del estudiante", async (t) => {
+  const { connect, docs, advance } = await setup(t);
+  const client = await connect();
+  const first = await create(client);
+  const second = await create(client);
+  const value = plan(); value.name = "Edicion";
+  const approval = await preview(client, first.prescriberUrl, value);
+  const args = { prescriber: first.prescriberUrl, plan: value, approvalToken: approval.approvalToken };
+  assert.equal((await call(client, "update_plan", { ...args, plan: { ...value, name: "Otro" } })).code, "INVALID_APPROVAL");
+  assert.equal((await call(client, "update_plan", { ...args, prescriber: second.prescriberUrl })).code, "INVALID_APPROVAL");
+  assert.equal((await call(client, "update_plan", { ...args, approvalToken: approval.approvalToken + "x" })).code, "INVALID_APPROVAL");
+  docs[0].execution["1:1:2"] = { sets: "8" };
+  assert.equal((await call(client, "update_plan", args)).code, "CONFLICT");
+  const fresh = await preview(client, first.prescriberUrl, value);
+  advance(600001);
+  assert.equal((await call(client, "update_plan", { ...args, approvalToken: fresh.approvalToken })).code, "INVALID_APPROVAL");
+});
+
+test("compare-and-swap detecta carrera sin cambiar timestamp y admite campos legados ausentes", async (t) => {
+  const { connect, docs, collection } = await setup(t);
+  const client = await connect();
+  const created = await create(client);
+  delete docs[0].execution; delete docs[0].sessionDates; delete docs[0].updatedAt;
+  const value = plan(); value.name = "Cambio";
+  const approval = await preview(client, created.prescriberUrl, value);
+  const args = { prescriber: created.prescriberUrl, plan: value, approvalToken: approval.approvalToken };
+  assert.equal((await call(client, "update_plan", args)).isError, false);
+  const next = await preview(client, created.prescriberUrl, plan());
+  const timestamp = docs[0].updatedAt;
+  collection.beforeUpdate = () => { docs[0].execution["1:1:2"] = { sets: "9" }; };
+  assert.equal((await call(client, "update_plan", { ...args, plan: plan(), approvalToken: next.approvalToken })).code, "CONFLICT");
+  assert.deepEqual(docs[0].updatedAt, timestamp);
+  assert.equal(docs[0].execution["1:1:2"].sets, "9");
+  assert.equal(docs[0].prescribedPlan.name, "Cambio");
+});
+
+test("rotar clave invalida aprobaciones y base de datos ausente no escribe", async (t) => {
+  const first = await setup(t);
+  const client = await first.connect();
+  const created = await create(client);
+  const approval = await preview(client, created.prescriberUrl, plan());
+  const rotated = await setup(t, { apiKey: "another-test-secret-key-123456789012345", getPlans: () => first.collection });
+  // The test connection helper uses the old key, as would a revoked connector.
+  await assert.rejects(rotated.connect(), (error) => error.code === 401);
+  const rotatedClient = await rotated.connect("another-test-secret-key-123456789012345");
+  assert.equal((await call(rotatedClient, "update_plan", {
+    prescriber: created.prescriberUrl, plan: plan(), approvalToken: approval.approvalToken,
+  })).code, "INVALID_APPROVAL");
+  const unavailable = await setup(t, { getPlans: () => null });
+  const result = await create(await unavailable.connect());
+  assert.equal(result.code, "UNAVAILABLE");
+});
