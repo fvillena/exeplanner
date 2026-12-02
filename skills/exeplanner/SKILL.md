@@ -1,6 +1,6 @@
 ---
 name: exeplanner
-description: Entrevista, disena, consulta, revisa y gestiona planificaciones de entrenamiento en Exeplanner mediante MCP. Usar cuando el usuario pida crear una rutina o plan, completar su ficha o perfil, preguntar que datos faltan, revisar sesiones, consultar progreso, copiar ejercicios o modificar una planificacion, aunque no mencione Exeplanner por nombre.
+description: Recaba del prescriptor la informacion del estudiante, disena, consulta, revisa y gestiona planificaciones de entrenamiento en Exeplanner mediante MCP. Usar al crear una rutina o plan, completar una ficha o perfil, preguntar que datos faltan, revisar sesiones, consultar progreso, copiar ejercicios o modificar una planificacion, aunque no se mencione Exeplanner por nombre.
 compatibility: Para Open WebUI con soporte de Agent Skills y herramientas del MCP de Exeplanner configuradas. Requiere importar o registrar el skill en el cliente; su presencia en el repositorio no lo instala automaticamente.
 ---
 
@@ -15,6 +15,10 @@ Este skill contiene el procedimiento operativo de Exeplanner: entrevista, diseno
 - Para una modificacion puntual, lee el destino y limita los cambios a lo solicitado. No repitas toda la entrevista ni exijas completar pendientes anteriores ajenos al cambio.
 
 ## Entrevistar sin omisiones
+
+Dirige la entrevista al prescriptor acerca del estudiante: por ejemplo, "Que edad tiene el estudiante?" o "Cual es su objetivo principal?", no "Que edad tienes?". Adapta tambien a tercera persona las preguntas orientativas devueltas por el MCP. Si no se conoce el destinatario, pregunta primero por el nombre del estudiante, sin volver a preguntar su rol al interlocutor por defecto. Solo usa segunda persona para datos del estudiante cuando el interlocutor indique expresamente que el plan es para si mismo.
+
+No copies el nombre, perfil, recuerdos personales ni datos de salud del interlocutor a la ficha del estudiante. Atribuye cada respuesta a la persona indicada y, si una respuesta en primera persona introduce una ambiguedad real, aclara a quien corresponde antes de guardarla. No mezcles datos entre estudiantes al cambiar de plan.
 
 1. Consulta `get_plan_requirements` para obtener el esquema, las preguntas y las dosis por tipo de ejercicio.
 2. Recupera las respuestas ya disponibles en la conversacion y, si existe, en el plan leido. Manten un borrador con datos conocidos y pendientes; no escribas por cada respuesta.
