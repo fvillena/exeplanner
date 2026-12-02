@@ -12,7 +12,7 @@ const bundle = await rolldown({
   input: entry,
   external: (id) => id !== entry,
   transform: { jsx: { runtime: "classic" } },
-   plugins: [{ name: "test-app", transform: (code) => `${code}\nexport { App as TestApp, ReorderHandle, StudentExerciseDescription, ExerciseLibrary, ExerciseAnimation, AdminView };` }],
+   plugins: [{ name: "test-app", transform: (code) => `${code}\nexport { App as TestApp, AppRouter, LibraryView, ReorderHandle, StudentExerciseDescription, ExerciseLibrary, ExerciseAnimation, AdminView };` }],
 });
 const { output } = await bundle.generate({ format: "cjs" });
 const compiled = output[0].code;
@@ -92,7 +92,7 @@ function editor(props = {}, api = {}, component = "TestApp") {
     },
     window: {
       confirm: api.confirm || (() => false),
-      location: { pathname: "/", origin: "https://example.com", search: "" },
+      location: { pathname: api.pathname || "/", origin: "https://example.com", search: "" },
       history: { replaceState: (...args) => urls.push(args[2]) },
       innerHeight: 900, scrollBy() {},
       setTimeout: (callback, delay) => { const id = Symbol(); timers.set(id, { callback, delay }); return id; },
@@ -117,6 +117,7 @@ function editor(props = {}, api = {}, component = "TestApp") {
   render();
   return {
     requests, urls, timers, intervals, render, listeners,
+    componentType: (name) => context.exports[name],
     get document() { return context.document; },
     get plan() { return hooks[0]; },
     get pdfError() { return hooks[10].error; },
@@ -838,6 +839,58 @@ test("short and empty descriptions do not offer expansion", () => {
       assert.equal(app.find((node) => typeof node.type === "function").props.children[0], description);
     }
   }
+});
+
+test("library route renders a standalone read-only view without mounting the editor", async () => {
+  for (const pathname of ["/library", "/library/"]) {
+    const router = editor({}, { pathname }, "AppRouter");
+    const view = router.find((node) => node.type === router.componentType("LibraryView"));
+    assert.ok(view);
+    assert.equal(router.timers.size, 0);
+    assert.equal(router.requests.length, 0);
+  }
+  const app = editor({}, {}, "LibraryView");
+  assert.ok(app.find((node) => node.type === "main"));
+  assert.ok(app.find((node) => node.type === "a" && node.props.href === "/"));
+  const library = app.find((node) => node.type === app.componentType("ExerciseLibrary"));
+  assert.ok(library);
+  assert.equal(library.props.onAdd, undefined);
+  await app.save();
+  assert.equal(app.requests.length, 0);
+});
+
+test("planner links to standalone library in a new tab without changing the draft", async () => {
+  const app = editor();
+  const before = app.plan;
+  const link = app.find((node) => node.type === "a" && node.props.href === "/library");
+  assert.ok(link);
+  assert.equal(link.props.target, "_blank");
+  assert.equal(link.props.rel, "noreferrer");
+  await app.save();
+  assert.equal(app.plan, before);
+  assert.equal(app.requests.length, 0);
+});
+
+test("standalone library supports browsing and filtering without add actions or saves", async () => {
+  const records = Array.from({ length: 31 }, (_, index) => ({ id: `${index}`, name: `Curl ${index}`, description: "Flexiona los brazos.", category: "upper arms", equipment: "barbell", target: "biceps", gif_path: "videos/0001-example.gif" }));
+  const app = editor({}, { loadExerciseLibrary: async () => records }, "ExerciseLibrary");
+  await app.flush();
+  assert.ok(app.find((node) => node.type === "h1" && node.props.children.includes("Biblioteca de ejercicios")));
+  assert.equal(app.find((node) => node.type === "button" && node.props.children.includes("Añadir a la sesión")), undefined);
+  assert.ok(app.find((node) => node.type === "summary" && node.props.children.includes("Ver instrucciones")));
+  assert.ok(app.find((node) => node.type === app.componentType("ExerciseAnimation")));
+  app.find((node) => node.type === "button" && node.props.children.includes("Siguiente")).props.onClick();
+  app.render();
+  assert.ok(app.find((node) => node.type === "h3" && node.props.children.includes("Curl 30")));
+  app.find((node) => node.type === "input").props.onChange({ target: { value: "no existe" } });
+  app.render();
+  assert.ok(app.find((node) => node.type === "p" && node.props.children.includes("No hay ejercicios que coincidan con los filtros.")));
+  app.find((node) => node.type === "button" && node.props.children.includes("Limpiar filtros")).props.onClick();
+  app.render();
+  assert.ok(app.find((node) => node.type === "h3" && node.props.children.includes("Curl 0")));
+  await app.save();
+  assert.equal(app.requests.length, 0);
+  assert.equal(app.timers.size, 0);
 });
 
 test("library open and cancellation leave the plan untouched", async () => {

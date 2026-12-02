@@ -859,8 +859,19 @@ nav button:hover,
 .library-pagination > button { width: auto; flex: 0 0 auto; justify-content: center; }
 .library-attribution { margin-top: 22px; }
 .library-attribution a { color: var(--green); }
+.library-page main { max-width: 1180px; }
+.library-page .library-heading h1 { margin: 8px 0; font-size: clamp(24px, 4vw, 32px); }
+.library-page .library-heading p { max-width: 680px; }
+.library-page .topbar { gap: 16px; height: auto; min-height: 76px; flex-wrap: wrap; padding-top: 16px; padding-bottom: 16px; }
+.library-page .brand { color: var(--ink); }
+
+@media (min-width: 721px) and (max-width: 1100px) {
+    .library-page .library-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .library-page .library-filters > label:first-child { grid-column: 1 / -1; }
+}
 
 @media (max-width: 720px) {
+    .library-page main { padding: 24px 12px 40px; }
     .exercise-library { padding: 16px; }
     .library-heading { flex-direction: column; }
     .library-filters, .library-results { grid-template-columns: 1fr; }

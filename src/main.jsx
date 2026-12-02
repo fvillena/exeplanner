@@ -537,6 +537,7 @@ function ReorderHandle({ kind, index, count, name, onMove }) {
 
 function AppRouter() {
   if (/^\/admin\/?$/.test(window.location.pathname)) return <AdminView />;
+  if (/^\/library\/?$/.test(window.location.pathname)) return <LibraryView />;
   const planMatch = window.location.pathname.match(/^\/p\/([^/]+)/);
   if (planMatch) return <PlanAccessView token={decodeURIComponent(planMatch[1])} />;
   const studentMatch = window.location.pathname.match(/^\/s\/([^/]+)/);
@@ -699,6 +700,16 @@ function AdminView() {
   </div>;
 }
 
+function LibraryView() {
+  return <div className="shared-page library-page">
+    <header className="topbar student-topbar">
+      <a className="brand topbar-brand" href="/"><div className="brand-mark"><Activity size={20} /></div><span>exe<span>planner</span></span></a>
+      <a className="outline-btn" href="/">Ir al planificador</a>
+    </header>
+    <main><ExerciseLibrary /></main>
+  </div>;
+}
+
 function ExerciseAnimation({ record }) {
   const [failed, setFailed] = useState(false);
   const url = exerciseGifUrl(record);
@@ -749,10 +760,12 @@ function ExerciseLibrary({ sessionName, onAdd, onClose, modal = false }) {
   const pageCount = Math.max(1, Math.ceil(filtered.length / 30));
   const options = (field) => [...new Set((records || []).map((record) => record[field]))]
     .sort((a, b) => libraryLabel(a).localeCompare(libraryLabel(b), "es"));
+  const Heading = onAdd ? "h2" : "h1";
   const content = <>
     <header ref={headingRef} className="library-heading">
-      <div><span className="field-kicker">CATÁLOGO DE EJERCICIOS</span><h2 id="exercise-library-title">Biblioteca de ejercicios</h2>
-        <p>Se añadirá a <strong>{sessionName}</strong> en todas las semanas. Podrás editarlo después.</p></div>
+      <div><span className="field-kicker">CATÁLOGO DE EJERCICIOS</span><Heading id="exercise-library-title">Biblioteca de ejercicios</Heading>
+        {onAdd ? <p>Se añadirá a <strong>{sessionName}</strong> en todas las semanas. Podrás editarlo después.</p>
+          : <p>Explora ejercicios por zona corporal, equipamiento o músculo. Consulta sus instrucciones y animaciones sin crear una planificación.</p>}</div>
       {onClose && <button type="button" className="library-close" onClick={onClose}>Cerrar biblioteca</button>}
     </header>
     <div className="library-filters">
@@ -777,7 +790,7 @@ function ExerciseLibrary({ sessionName, onAdd, onClose, modal = false }) {
         <div><h3>{record.name}</h3><p className="library-meta">{libraryLabel(record.category)} · {libraryLabel(record.equipment)} · {libraryLabel(record.target)}</p></div>
         <details><summary>Ver instrucciones</summary><p>{record.description || "Sin instrucciones disponibles."}</p></details>
         <ExerciseAnimation record={record} />
-        <button type="button" onClick={() => onAdd(record)}>Añadir a la sesión</button>
+        {onAdd && <button type="button" onClick={() => onAdd(record)}>Añadir a la sesión</button>}
       </article>)}
     </div>
     {records && pageCount > 1 && <nav className="library-pagination" aria-label="Páginas de ejercicios">
@@ -2057,6 +2070,7 @@ function App({ initialPlan: providedPlan = null, serverPlan = null, initialRevis
         <header className="topbar">
            <a className="brand topbar-brand" href="/"><div className="brand-mark"><Activity size={20} /></div><span>exe<span>planner</span></span></a>
           <div className="top-actions">
+            <a className="outline-btn" href="/library" target="_blank" rel="noreferrer" aria-label="Explorar biblioteca (nueva pestaña)"><Dumbbell size={16} /> Biblioteca</a>
             <button className="outline-btn" onClick={() => window.location.assign("/")}>
               <Plus size={16} /> Nueva planificación
             </button>
