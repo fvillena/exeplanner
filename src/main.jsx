@@ -1707,10 +1707,10 @@ function App({ initialPlan: providedPlan = null, serverPlan = null, initialRevis
           const isLoad = detail.startsWith("Carga:");
           const isIntensity =
             exercise.type !== "strength" && detail === exercise.intensity;
-          const fontSize = isIntensity ? bodyFontSize : secondaryFontSize;
+          const fontSize = isLoad || isIntensity ? bodyFontSize : secondaryFontSize;
           const fontStyle = isLoad || isIntensity ? "bold" : "normal";
           return {
-            lines: getCellLines(detail, fontSize, fontStyle),
+            lines: getCellLines(isLoad ? detail.replace(/^Carga:\s*/, "") : detail, fontSize, fontStyle),
             fontSize,
             fontStyle,
             isLoad,
@@ -1722,7 +1722,6 @@ function App({ initialPlan: providedPlan = null, serverPlan = null, initialRevis
         if (secondaryDetails.length) {
           secondaryDetails.forEach((detail) => {
             if (detail.isLoad) {
-              const value = detail.lines.join(" ").replace(/^Carga:\s*/, "");
               drawCenteredLines(
                 ["Carga:"],
                 secondaryY,
@@ -1731,13 +1730,13 @@ function App({ initialPlan: providedPlan = null, serverPlan = null, initialRevis
                 [138, 149, 142],
               );
               drawCenteredLines(
-                [value],
+                detail.lines,
                 secondaryY + lineHeight,
                 bodyFontSize,
                 "bold",
                 [138, 149, 142],
               );
-              secondaryY += 2 * lineHeight;
+              secondaryY += (1 + detail.lines.length) * lineHeight;
             } else {
               drawCenteredLines(
                 detail.lines,
@@ -1804,7 +1803,7 @@ function App({ initialPlan: providedPlan = null, serverPlan = null, initialRevis
                   (total, detail) =>
                     total +
                     (detail.startsWith("Carga:")
-                      ? 2
+                      ? 1 + getCellLines(detail.replace(/^Carga:\s*/, ""), bodyFontSize, "bold").length
                       : getCellLines(
                         detail,
                         exercise.type !== "strength" &&

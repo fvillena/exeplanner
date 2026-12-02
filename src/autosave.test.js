@@ -5,6 +5,7 @@ import { test } from "node:test";
 import vm from "node:vm";
 import { rolldown } from "rolldown";
 import * as exerciseLibrary from "./exercise-library.js";
+import { jsPDF } from "jspdf";
 
 const entry = fileURLToPath(new URL("./main.jsx", import.meta.url));
 const bundle = await rolldown({
@@ -60,7 +61,7 @@ function editor(props = {}, api = {}, component = "TestApp") {
   const modules = {
     react,
     "react-dom/client": { createRoot: () => ({ render() {} }) },
-     jspdf: {}, qrcode: {}, "lucide-react": {}, "./styles.css": {},
+     jspdf: { jsPDF: api.jsPDF }, qrcode: {}, "lucide-react": {}, "./styles.css": {},
      "./exercise-library.js": { ...exerciseLibrary, loadExerciseLibrary: api.loadExerciseLibrary || exerciseLibrary.loadExerciseLibrary },
     "./api": {
       getAdminSession: api.getAdminSession,
@@ -118,6 +119,7 @@ function editor(props = {}, api = {}, component = "TestApp") {
     requests, urls, timers, intervals, render, listeners,
     get document() { return context.document; },
     get plan() { return hooks[0]; },
+    get pdfError() { return hooks[10].error; },
     find,
     move(kind, index, targetIndex) {
       find((node) => typeof node.type === "function" && node.props.kind === kind && node.props.index === index).props.onMove(index, targetIndex);
@@ -642,6 +644,75 @@ function reorderPlan() {
     })),
   };
 }
+
+test("PDF wraps load values within their cells and reserves space before rest, notes and the next row", async () => {
+  for (const weekCount of [4, 8]) {
+    const initialPlan = reorderPlan();
+    const load = "Carga progresiva de 12 a 18 kg por mancuerna segun tolerancia";
+    initialPlan.studentProfile = {
+      age: "", sex: "", weight: "", height: "", bodyFat: "", injuries: "",
+      medicalNotes: "", caseDescription: "", goal: "",
+    };
+    initialPlan.weeks = Array.from({ length: weekCount }, (_, index) => ({
+      ...structuredClone(initialPlan.weeks[0]), number: index + 1,
+    }));
+    for (const week of initialPlan.weeks) {
+      week.days = week.days.slice(0, 1);
+      week.days[0].exercises = week.days[0].exercises.slice(0, 2);
+      Object.assign(week.days[0].exercises[0], { load, rest: "90", notes: "Nota posterior" });
+    }
+    const original = editor({ initialPlan });
+    original.change("Ana PDF");
+    await original.save();
+    let pdf;
+    let saved = false;
+    const texts = [];
+    const borders = [];
+    const app = editor({ initialPlan: original.plan, serverPlan: original.requests[0].plan, pdfOnly: true }, {
+      jsPDF: function (options) {
+        pdf = new jsPDF(options);
+        const text = pdf.text.bind(pdf);
+        pdf.text = (value, x, y, ...args) => {
+          texts.push({ value, x, y, width: pdf.getTextWidth(String(value)), page: pdf.getCurrentPageInfo().pageNumber });
+          return text(value, x, y, ...args);
+        };
+        const line = pdf.line.bind(pdf);
+        pdf.line = (x1, y1, x2, y2, ...args) => {
+          borders.push({ x1, y1, x2, y2, page: pdf.getCurrentPageInfo().pageNumber });
+          return line(x1, y1, x2, y2, ...args);
+        };
+        pdf.save = () => { saved = true; };
+        return pdf;
+      },
+    });
+    await app.find((node) => node.type === "button" && node.props.children.includes("Descargar PDF")).props.onClick();
+    assert.ok(saved, `PDF generation must finish successfully: ${app.pdfError}`);
+    const colWidth = (pdf.internal.pageSize.getWidth() - 32) / (weekCount + 1);
+    pdf.setFont("helvetica", "bold");
+    pdf.setFontSize(9);
+    const expectedLines = pdf.splitTextToSize(load, colWidth - 4);
+    assert.ok(expectedLines.length > 1);
+    const labels = texts.filter(({ value }) => value === "Carga:");
+    assert.equal(labels.length, weekCount * 2);
+    for (const label of labels.filter((_, index) => index < weekCount)) {
+      const column = Math.floor((label.x - 16) / colWidth);
+      const left = 16 + column * colWidth;
+      const cellTexts = texts.filter((item) => item.page === label.page && item.y > label.y && item.x >= left && item.x < left + colWidth);
+      const loadLines = cellTexts.slice(0, expectedLines.length);
+      assert.deepEqual(loadLines.map(({ value }) => value), expectedLines);
+      for (const item of loadLines) {
+        assert.ok(item.x >= left + 2 - 0.01);
+        assert.ok(item.x + item.width <= left + colWidth - 2 + 0.01);
+      }
+      const rest = cellTexts.find(({ value }) => String(value).startsWith("Descanso:"));
+      const note = cellTexts.find(({ value }) => value === "Nota");
+      assert.ok(rest.y > loadLines.at(-1).y);
+      assert.ok(note.y > rest.y);
+      const bottom = borders.find((border) => border.page === label.page && border.y1 === border.y2 && border.y1 > label.y);
+      assert.ok(bottom.y1 > note.y, "Row border must leave room for wrapped load and following details");
+    }
+  }
+});
 
 test("session reordering preserves selection, IDs and weekly prescriptions", async () => {
   const initialPlan = reorderPlan();
