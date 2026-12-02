@@ -135,21 +135,30 @@ export function createMcpRouter({ getPlans, apiKey, publicOrigin, now = Date.now
     prescriberUrl: `${origin.origin}/p/${doc.prescriberToken}`,
     studentUrl: `${origin.origin}/s/${doc.studentToken}`,
   });
-  const resolvePlan = async (value) => {
+  const resolvePlan = async (value, allowStudent = false) => {
     let token = value;
+    let field;
+    const invalidLink = () => fail("INVALID_LINK", allowStudent ? "Enlace de plan no valido" : "Enlace de prescriptor no valido");
     if (!/^[\w-]{12}$/.test(token)) {
       try {
         const url = new URL(value);
         if (url.origin !== origin.origin || url.username || url.password || url.search || url.hash ||
-          !/^\/p\/[\w-]{12}$/.test(url.pathname)) throw new Error();
+          !/^\/[ps]\/[\w-]{12}$/.test(url.pathname) ||
+          (!allowStudent && url.pathname.startsWith("/s/"))) throw new Error();
+        field = url.pathname.startsWith("/s/") ? "studentToken" : "prescriberToken";
         token = url.pathname.slice(3);
-      } catch { fail("INVALID_LINK", "Enlace de prescriptor no valido"); }
+      } catch { invalidLink(); }
     }
     const collection = getPlans();
     if (!collection) fail("UNAVAILABLE", "Base de datos no disponible");
-    const doc = await collection.findOne({ prescriberToken: token });
-    if (!doc) fail("INVALID_LINK", "Enlace de prescriptor no valido");
-    return { collection, doc };
+    let role = field === "studentToken" ? "student" : "prescriber";
+    let doc = await collection.findOne({ [field || "prescriberToken"]: token });
+    if (!doc && !field && allowStudent) {
+      doc = await collection.findOne({ studentToken: token });
+      role = "student";
+    }
+    if (!doc) invalidLink();
+    return { collection, doc, role };
   };
   router.use(rateLimit({ windowMs: 60_000, limit: requestLimit, standardHeaders: "draft-7", legacyHeaders: false,
     handler: (_req, res) => res.status(429).json({ error: "Demasiadas peticiones" }),
@@ -198,11 +207,13 @@ export function createMcpRouter({ getPlans, apiKey, publicOrigin, now = Date.now
       const result = await collection.insertOne(doc);
       return { id: String(result.insertedId), ...links(doc), revision: revision(doc) };
     });
-    register("get_plan", "Consultar un plan mediante enlace de prescriptor. El perfil puede contener datos de salud.", {
-      prescriber: prescriberSchema, includeExecution: z.boolean().default(false),
+    register("get_plan", "Consultar un plan mediante enlace de prescriptor /p/ o estudiante /s/. El enlace de estudiante permite leer y copiar ejercicios, nunca editar el origen ni obtener su enlace de prescriptor. El perfil puede contener datos de salud.", {
+      prescriber: z.string().min(1).max(2048).describe("Token o enlace /p/ de prescriptor o /s/ de estudiante. Se conserva el nombre del argumento; /s/ solo permite lectura."),
+      includeExecution: z.boolean().default(false),
     }, true, async ({ prescriber, includeExecution }) => {
-      const { doc } = await resolvePlan(prescriber);
-      return { id: String(doc._id), prescribedPlan: doc.prescribedPlan, revision: revision(doc), ...links(doc),
+      const { doc, role } = await resolvePlan(prescriber, true);
+      return { id: String(doc._id), role, prescribedPlan: doc.prescribedPlan, revision: revision(doc),
+        ...(role === "prescriber" ? links(doc) : { studentUrl: links(doc).studentUrl }),
         ...(includeExecution ? { execution: doc.execution || {}, sessionDates: doc.sessionDates || {} } : {}),
       };
     });

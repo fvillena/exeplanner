@@ -19,7 +19,7 @@ const plan = () => ({ version: 2, name: "Prueba", sessions: [{ id: 1, name: "Ses
 async function setup(t, options = {}) {
   const docs = [];
   const collection = {
-    async findOne(filter) { return structuredClone(docs.find((doc) => doc.prescriberToken === filter.prescriberToken) || null); },
+    async findOne(filter) { return structuredClone(docs.find((doc) => Object.entries(filter).every(([field, value]) => doc[field] === value)) || null); },
     async insertOne(doc) {
       const saved = structuredClone({ ...doc, _id: `plan-${docs.length + 1}` });
       docs.push(saved);
@@ -135,7 +135,7 @@ test("MCP limita solicitudes y sanea errores de base de datos", async (t) => {
   });
 });
 
-test("crear/consultar conserva esquema publico y restringe acceso a enlaces prescriptor", async (t) => {
+test("crear/consultar conserva esquema publico y restringe acceso a enlaces validos", async (t) => {
   const { connect, docs } = await setup(t);
   const client = await connect();
   const example = JSON.parse(await readFile(new URL("../example.json", import.meta.url), "utf8"));
@@ -148,12 +148,69 @@ test("crear/consultar conserva esquema publico y restringe acceso a enlaces pres
   assert.equal(got.prescribedPlan.name, example.name);
   assert.equal(got.revision, created.revision);
   assert.equal(got.execution, undefined);
-  for (const prescriber of [created.studentUrl, docs[0].studentToken, created.id, created.prescriberUrl.replace("planner.example.com", "evil.example"), `${created.prescriberUrl}?key=secret`]) {
+  assert.equal(got.role, "prescriber");
+  for (const prescriber of [created.id, created.prescriberUrl.replace("planner.example.com", "evil.example"), `${created.prescriberUrl}?key=secret`]) {
     assert.equal((await call(client, "get_plan", { prescriber })).isError, true);
   }
   const second = await create(client);
   assert.notEqual(second.prescriberUrl, created.prescriberUrl);
   assert.equal((await call(client, "get_plan", { prescriber: second.prescriberUrl })).id, second.id);
+});
+
+test("enlace estudiante permite leer sin filtrar credenciales ni conceder edicion", async (t) => {
+  const { connect, docs } = await setup(t);
+  const client = await connect();
+  const created = await create(client);
+  docs[0].execution = { "1:1:2": { sets: "5" } };
+  docs[0].sessionDates = { "1:1": "2026-12-01" };
+  const before = structuredClone(docs[0]);
+  const approval = await preview(client, created.prescriberUrl, plan());
+  for (const prescriber of [created.studentUrl, docs[0].studentToken]) {
+    const got = await call(client, "get_plan", { prescriber });
+    assert.equal(got.isError, false);
+    assert.equal(got.role, "student");
+    assert.equal(got.id, created.id);
+    assert.deepEqual(got.prescribedPlan, docs[0].prescribedPlan);
+    assert.equal(got.prescriberUrl, undefined);
+    assert.equal(got.execution, undefined);
+    assert.equal(got.sessionDates, undefined);
+    assert.doesNotMatch(JSON.stringify(got), new RegExp(docs[0].prescriberToken));
+    const withExecution = await call(client, "get_plan", { prescriber, includeExecution: true });
+    assert.deepEqual(withExecution.execution, docs[0].execution);
+    assert.deepEqual(withExecution.sessionDates, docs[0].sessionDates);
+    assert.equal((await preview(client, prescriber, plan())).code, "INVALID_LINK");
+    assert.equal((await call(client, "update_plan", {
+      prescriber, plan: plan(), approvalToken: approval.approvalToken,
+    })).code, "INVALID_LINK");
+  }
+  for (const prescriber of [
+    created.studentUrl.replace("planner.example.com", "evil.example"),
+    created.studentUrl.replace("/s/", "/p/"),
+    created.prescriberUrl.replace("/p/", "/s/"),
+    `${created.studentUrl}?key=secret`, `${created.studentUrl}#fragment`,
+    `${origin}/s/unknownToken`,
+  ]) assert.equal((await call(client, "get_plan", { prescriber })).code, "INVALID_LINK");
+  assert.deepEqual(docs[0], before);
+});
+
+test("copia ejercicios desde enlace estudiante a un destino autorizado sin modificar el origen", async (t) => {
+  const { connect, docs } = await setup(t);
+  const client = await connect();
+  const sourcePlan = plan();
+  sourcePlan.sessions[0].exercises[0].name = "Ejercicio del origen";
+  const source = await create(client, sourcePlan);
+  const target = await create(client);
+  const sourceBefore = structuredClone(docs[0]);
+  const read = await call(client, "get_plan", { prescriber: source.studentUrl });
+  const candidate = structuredClone(docs[1].prescribedPlan);
+  candidate.sessions[0].exercises = read.prescribedPlan.sessions[0].exercises;
+  const approval = await preview(client, target.prescriberUrl, candidate);
+  const result = await call(client, "update_plan", {
+    prescriber: target.prescriberUrl, plan: candidate, approvalToken: approval.approvalToken,
+  });
+  assert.equal(result.isError, false);
+  assert.equal(docs[1].prescribedPlan.sessions[0].exercises[0].name, "Ejercicio del origen");
+  assert.deepEqual(docs[0], sourceBefore);
 });
 
 test("validacion rechaza estructuras, fechas, duplicados y semanas inconsistentes", async (t) => {

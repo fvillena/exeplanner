@@ -19,7 +19,7 @@
 ## MCP remoto
 
 - `/api/mcp`, implementado en `server/mcp.js`, usa Streamable HTTP sin estado. Requiere la cabecera `x-api-key` con una clave dedicada `MCP_API_KEY`; sin clave configurada, el acceso MCP queda deshabilitado. No usa OAuth ni credenciales de administrador.
-- Herramientas: `create_plan`, `get_plan`, `preview_plan_update` y `update_plan`. El acceso a un plan existente requiere su enlace de prescriptor, no acceso a `/admin`; el enlace de estudiante no concede edicion.
+- Herramientas: `create_plan`, `get_plan`, `preview_plan_update` y `update_plan`. `get_plan` acepta enlace/token de prescriptor o estudiante en su argumento existente `prescriber`; devuelve `role` y nunca revela el enlace/token de prescriptor al consultar como estudiante. Permite leer ejercicios para copiarlos a otro plan. Ejecuciones y fechas solo se incluyen con `includeExecution`. `preview_plan_update` y `update_plan` siguen exigiendo enlace/token de prescriptor; el enlace de estudiante no concede edicion ni acceso a `/admin`.
 - Antes de actualizar, obtener una preview firmada con `preview_plan_update`, valida durante 10 minutos, y usarla en `update_plan`. Si implica perdida de datos, exigir confirmacion explicita del usuario y `confirmDataLoss`; no confirmar automaticamente.
 - MCP no cambia el esquema persistido de los planes. Conservar IDs, ejecuciones y fechas segun los invariantes existentes. Limitacion: pestanas antiguas del editor que usan REST pueden sobrescribir posteriormente los cambios MCP; recargar antes de seguir editando.
 - Configuracion solo del backend: `MCP_API_KEY` y `APP_ORIGIN`, ambas pasadas por Compose. `APP_ORIGIN` debe ser el origen publico HTTPS completo. Generar una clave de 32 bytes con `node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"`. Nunca exponer la clave con variables `VITE_`, en el frontend, en URLs ni en el repositorio.
@@ -29,7 +29,7 @@ Para Claude Desktop:
 1. Publicar el servicio tras un proxy HTTPS en el puerto publico 443, con `/api/mcp` accesible y `APP_ORIGIN` configurado con ese origen publico.
 2. En la configuracion de conectores de Claude Desktop, anadir un conector remoto con URL `https://<dominio-publico>/api/mcp`, usando Streamable HTTP.
 3. Configurar la cabecera personalizada `x-api-key` con el valor de `MCP_API_KEY`, sin OAuth. La version o cliente utilizado debe permitir cabeceras personalizadas; si no las admite, este conector no es compatible directamente. No poner la clave en la URL ni sustituirla por credenciales admin.
-4. Para consultar o editar un plan existente, proporcionar su enlace de prescriptor. Revisar la preview y confirmar cualquier perdida de datos antes de actualizar.
+4. Para consultar un plan, proporcionar su enlace de estudiante o prescriptor; para editar, se necesita el enlace de prescriptor del destino. Revisar la preview y confirmar cualquier perdida de datos antes de actualizar. Tras desplegar cambios de herramientas, reconectar el conector para refrescar sus descripciones si Claude conserva las anteriores.
 
 ## Invariantes de datos y comportamiento
 
