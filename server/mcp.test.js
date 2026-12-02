@@ -18,7 +18,33 @@ const plan = () => ({ version: 2, name: "Prueba", sessions: [{ id: 1, name: "Ses
 
 async function setup(t, options = {}) {
   const docs = [];
+  const matching = (filter) => docs.filter((doc) => Object.entries(filter).every(([field, condition]) => {
+    const value = field.split(".").reduce((value, key) => value?.[key], doc);
+    return new RegExp(condition.$regex, condition.$options).test(value || "");
+  }));
   const collection = {
+    async countDocuments(filter) { return matching(filter).length; },
+    find(filter, { projection }) {
+      collection.lastListQuery = { filter, projection };
+      let sorting, offset = 0, size;
+      return {
+        sort(value) { sorting = value; return this; },
+        skip(value) { offset = value; return this; },
+        limit(value) { size = value; return this; },
+        async toArray() {
+          return matching(filter).sort((a, b) => {
+            for (const [field, direction] of Object.entries(sorting)) {
+              if (a[field] > b[field]) return direction;
+              if (a[field] < b[field]) return -direction;
+            }
+            return 0;
+          }).slice(offset, offset + size).map((doc) => ({
+            _id: doc._id, prescribedPlan: { name: doc.prescribedPlan?.name, student: doc.prescribedPlan?.student },
+            createdAt: doc.createdAt, updatedAt: doc.updatedAt, studentToken: doc.studentToken,
+          }));
+        },
+      };
+    },
     async findOne(filter) { return structuredClone(docs.find((doc) => Object.entries(filter).every(([field, value]) => doc[field] === value)) || null); },
     async insertOne(doc) {
       const saved = structuredClone({ ...doc, _id: `plan-${docs.length + 1}` });
@@ -81,6 +107,112 @@ const call = async (client, name, args) => {
 const create = (client, value = plan()) => call(client, "create_plan", { plan: value });
 const preview = (client, prescriber, value) => call(client, "preview_plan_update", { prescriber, plan: value });
 
+test("listado global filtra antes de paginar y revela solo el enlace estudiante autorizado", async (t) => {
+  const { connect, docs, collection } = await setup(t);
+  const client = await connect();
+  for (let index = 0; index < 30; index++) {
+    docs.push({
+      _id: `plan-${String(index).padStart(3, "0")}`, prescribedPlan: {
+        name: index === 0 ? "Fuerza [A].*" : "Fuerza", student: "Juan Perez", studentProfile: { medicalNotes: "private-medical" },
+      }, prescriberToken: `secret-p-${index}`, studentToken: `student-${String(index).padStart(4, "0")}`,
+      execution: { private: true }, sessionDates: { private: true },
+      createdAt: new Date("2026-01-01"), updatedAt: new Date("2026-12-01"),
+    });
+  }
+  docs.push({ _id: "other", prescribedPlan: { name: "Fuerza", student: "Ana" }, updatedAt: new Date("2026-12-02") });
+  const before = structuredClone(docs);
+  const first = await call(client, "list_plans", { student: "  jUAN pEREZ  " });
+  assert.equal(first.isError, false);
+  assert.equal(first.total, 30);
+  assert.equal(first.pages, 2);
+  assert.equal(first.page, 1);
+  assert.equal(first.plans.length, 25);
+  assert.equal(first.plans[0].id, "plan-029");
+  assert.deepEqual(Object.keys(first.plans[0]).sort(), ["createdAt", "id", "name", "student", "studentUrl", "updatedAt"]);
+  assert.deepEqual(Object.keys(collection.lastListQuery.projection).sort(), ["_id", "createdAt", "prescribedPlan.name", "prescribedPlan.student", "studentToken", "updatedAt"]);
+  assert.doesNotMatch(JSON.stringify(first), /private-medical|Token|prescriberUrl|secret-p-|execution|sessionDates/);
+  assert.equal(first.plans[0].studentUrl, `${origin}/s/student-0029`);
+  const read = await call(client, "get_plan", { prescriber: first.plans[0].studentUrl });
+  assert.equal(read.isError, false);
+  assert.equal(read.role, "student");
+  assert.equal(read.id, first.plans[0].id);
+  assert.equal(read.prescriberUrl, undefined);
+  assert.equal((await preview(client, first.plans[0].studentUrl, plan())).code, "INVALID_LINK");
+  const second = await call(client, "list_plans", { student: "juan", page: 2 });
+  assert.equal(second.plans.length, 5);
+  assert.equal(second.total, 30);
+  assert.equal(second.plans[4].id, "plan-000");
+  assert.equal(new Set([...first.plans, ...second.plans].map((doc) => doc.id)).size, 30);
+  const literal = await call(client, "list_plans", { student: "perez", name: "[A].*" });
+  assert.equal(literal.total, 1);
+  assert.equal(literal.plans[0].id, "plan-000");
+  assert.equal((await call(client, "list_plans", { name: ".*" })).total, 1);
+  assert.equal((await call(client, "list_plans", { student: "Ana", name: "[A]" })).total, 0);
+  const all = await call(client, "list_plans", {});
+  assert.equal(all.total, 31);
+  assert.equal(all.plans[0].id, "other");
+  assert.equal(all.plans[0].studentUrl, null);
+  const beyond = await call(client, "list_plans", { student: "Juan", page: 3 });
+  assert.deepEqual(beyond.plans, []);
+  assert.equal(beyond.total, 30);
+  assert.equal((await call(client, "get_plan", { prescriber: first.plans[0].id })).isError, true);
+  assert.equal((await preview(client, first.plans[0].id, plan())).isError, true);
+  assert.deepEqual(docs, before);
+});
+
+test("busqueda tolera acentos, dieresis y ene con tilde en ambas direcciones sin cambiar nombres", async (t) => {
+  const { connect, docs } = await setup(t);
+  const client = await connect();
+  const names = ["Juan Perez Munoz", "Juan P\u00e9rez Mu\u00f1oz", "JUAN PE\u0301REZ MUN\u0303OZ"];
+  for (let index = 0; index < 28; index++) docs.push({
+    _id: String(index).padStart(3, "0"), prescribedPlan: {
+      name: index % 2 ? "Rehabilitaci\u00f3n [A].*" : "Rehabilitacion [A].*",
+      student: names[index % names.length],
+    }, updatedAt: new Date("2026-12-01"),
+  });
+  docs.push({ _id: "other", prescribedPlan: { name: "Cardio", student: "Ana" } });
+  const before = structuredClone(docs);
+  for (const student of ["perez", "P\u00c9REZ", "pe\u0301rez", "munoz", "Mu\u00f1oz", "MUN\u0303OZ", "erez"]) {
+    const result = await call(client, "list_plans", { student, name: "rehabilitacion [a].*" });
+    assert.equal(result.total, 28, student);
+    assert.equal(result.pages, 2);
+    assert.equal(result.plans.length, 25);
+    const second = await call(client, "list_plans", { student, name: "rehabilitaci\u00f3n [a].*", page: 2 });
+    assert.equal(second.total, 28);
+    assert.equal(second.plans.length, 3);
+  }
+  docs.push({ _id: "vowels", prescribedPlan: { name: "\u00c1\u00c9\u00cd\u00d3\u00da \u00dc", student: "Test" } });
+  assert.equal((await call(client, "list_plans", { name: "aeiou u" })).total, 1);
+  docs.push({ _id: "plain", prescribedPlan: { name: "aeiou u", student: "Test" } });
+  assert.equal((await call(client, "list_plans", { name: "\u00e1\u00e9\u00ed\u00f3\u00fa \u00fc" })).total, 2);
+  assert.equal((await call(client, "list_plans", { student: "\u0301" })).code, "INVALID_INPUT");
+  assert.equal((await call(client, "list_plans", { name: "[b].*" })).total, 0);
+  assert.deepEqual(docs.slice(0, before.length), before);
+});
+
+test("listado valida filtros, pagina y permisos; errores no filtran secretos", async (t) => {
+  const { connect, request, collection } = await setup(t);
+  const client = await connect();
+  for (const args of [{ page: 0 }, { page: 1.5 }, { page: Number.MAX_SAFE_INTEGER }, { page: "1" },
+    { student: { $ne: "" } }, { student: "x".repeat(201) }, { name: [] }, { prescriber: "unexpected" }]) {
+    assert.equal((await call(client, "list_plans", args)).isError, true);
+  }
+  const empty = await call(client, "list_plans", {});
+  assert.deepEqual(empty.plans, []);
+  assert.equal(empty.total, 0);
+  assert.equal(empty.pages, 0);
+  const denied = await request({ method: "POST", headers: { "x-api-key": "", "content-type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "list_plans", arguments: {} } }),
+  });
+  assert.equal(denied.status, 401);
+  collection.countDocuments = async () => { throw new Error("mongodb://secret-password@host"); };
+  const failed = await call(client, "list_plans", {});
+  assert.equal(failed.code, "INTERNAL_ERROR");
+  assert.doesNotMatch(JSON.stringify(failed), /secret-password|mongodb/);
+  const unavailable = await setup(t, { getPlans: () => null });
+  assert.equal((await call(await unavailable.connect(), "list_plans", {})).code, "UNAVAILABLE");
+});
+
 test("MCP deshabilitado sin clave y configuracion invalida falla cerrada", async (t) => {
   const { request } = await setup(t, { apiKey: "" });
   const response = await request();
@@ -114,7 +246,13 @@ test("MCP exige cabecera por peticion, Host y Origin seguros y limita metodos/cu
   assert.equal((await request({ method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ x: "x".repeat(2100000) }) })).status, 413);
   const client = await connect();
   const tools = (await client.listTools()).tools;
-  assert.deepEqual(tools.map((tool) => tool.name).sort(), ["create_plan", "get_plan", "preview_plan_update", "update_plan"]);
+  assert.deepEqual(tools.map((tool) => tool.name).sort(), ["create_plan", "get_plan", "list_plans", "preview_plan_update", "update_plan"]);
+  assert.equal(tools.find((tool) => tool.name === "list_plans").annotations.readOnlyHint, true);
+  const listing = tools.find((tool) => tool.name === "list_plans");
+  for (const guidance of ["substrings literales continuos", "sin distinguir mayusculas ni acentos", "Juan Alberto Perez", "pedir confirmacion", "mismos filtros"]) {
+    assert.ok(listing.description.includes(guidance), guidance);
+  }
+  assert.match(listing.inputSchema.properties.student.description, /Substring literal continuo/);
   assert.equal(tools.find((tool) => tool.name === "get_plan").annotations.readOnlyHint, true);
   assert.equal(tools.find((tool) => tool.name === "update_plan").annotations.destructiveHint, true);
   assert.equal((await request()).status, 405);

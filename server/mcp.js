@@ -48,6 +48,20 @@ class ToolError extends Error {
 }
 const fail = (code, message) => { throw new ToolError(code, message); };
 
+function searchPattern(value) {
+  const folded = value.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+  if (!folded.trim()) fail("INVALID_INPUT", "El filtro debe contener texto para buscar");
+  const variants = {
+    a: "[a\u00e0\u00e1\u00e2\u00e3\u00e4\u00e5]", e: "[e\u00e8\u00e9\u00ea\u00eb]",
+    i: "[i\u00ec\u00ed\u00ee\u00ef]", o: "[o\u00f2\u00f3\u00f4\u00f5\u00f6]",
+    u: "[u\u00f9\u00fa\u00fb\u00fc]", n: "[n\u00f1]",
+  };
+  // Match existing NFC and decomposed spellings without migrating stored names.
+  return [...folded].map((char) => variants[char]
+    ? `${variants[char]}[\u0300-\u036f]*`
+    : char.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("");
+}
+
 function validatedPlan(value) {
   const plan = planSchema.parse(value);
   const sessionIds = new Set();
@@ -194,6 +208,28 @@ export function createMcpRouter({ getPlans, apiKey, publicOrigin, now = Date.now
         }
       });
     };
+    register("list_plans", "Buscar o listar todas las planificaciones sin modificarlas. Filtrar student para peticiones como 'todos los planes de Juan Perez'; name filtra el nombre del plan. Ambos filtros buscan substrings literales continuos sin distinguir mayusculas ni acentos en vocales y consideran n y \u00f1 equivalentes; no son busquedas difusas ni por palabras separadas. 'juan perez' no encuentra 'Juan Alberto Perez'; 'perez' encuentra 'Juan Alberto Perez', 'Juan Perez Martinez' y 'Juan P\u00e9rez'; 'munoz' encuentra 'Mu\u00f1oz'. Para nombres con variantes, buscar por un apellido o fragmento suficientemente especifico y, si procede, ampliar el fragmento. No es necesario repetir la busqueda cambiando acentos o n/\u00f1. Revisar y filtrar los candidatos, sin asumir que nombres parecidos son la misma persona. Si hay ambiguedad, mostrar los candidatos y pedir confirmacion antes de atribuirlos a una persona, copiar datos o modificar planes. Los filtros student y name se combinan con AND; para buscar una persona en todos sus planes, dejar name vacio. Devuelve ID, nombre, estudiante, fechas y studentUrl para leer el contenido con get_plan pasando ese enlace en prescriber. Nunca devuelve enlaces de prescriptor. El enlace estudiante es secreto y tambien permite registrar ejecuciones desde la web, pero no editar prescripciones mediante MCP. Paginas de 25, ordenadas por ultima actualizacion descendente. Para obtener todos los resultados, consultar las paginas restantes hasta pages con los mismos filtros; no declarar que no hay resultados o que la lista esta completa sin revisar las variantes y paginas pertinentes. El listado no es un snapshot entre peticiones.", {
+      student: z.string().max(200).default("").describe("Substring literal continuo del nombre del estudiante, por ejemplo 'perez' o 'munoz'. Ignora mayusculas y acentos en vocales; n y \u00f1 son equivalentes. Un nombre completo puede omitir coincidencias con segundos nombres; confirmar identidades ambiguas."),
+      name: z.string().max(200).default("").describe("Substring literal continuo del nombre de la planificacion, no del estudiante. Ignora mayusculas y acentos en vocales; n y \u00f1 son equivalentes. Se combina con student mediante AND. Dejar vacio para buscar todos los planes de una persona."),
+      page: z.number().int().positive().max(Math.floor(Number.MAX_SAFE_INTEGER / 25)).default(1),
+    }, true, async ({ student, name, page }) => {
+      const collection = getPlans();
+      if (!collection) fail("UNAVAILABLE", "Base de datos no disponible");
+      const filter = {};
+      for (const [field, value] of [["prescribedPlan.student", student], ["prescribedPlan.name", name]]) {
+        if (value.trim()) filter[field] = { $regex: searchPattern(value.trim()), $options: "i" };
+      }
+      const projection = { _id: 1, "prescribedPlan.name": 1, "prescribedPlan.student": 1, createdAt: 1, updatedAt: 1, studentToken: 1 };
+      const [documents, total] = await Promise.all([
+        collection.find(filter, { projection }).sort({ updatedAt: -1, _id: -1 }).skip((page - 1) * 25).limit(25).toArray(),
+        collection.countDocuments(filter),
+      ]);
+      return { plans: documents.map((doc) => ({
+        id: String(doc._id), name: doc.prescribedPlan?.name || "", student: doc.prescribedPlan?.student || "",
+        createdAt: doc.createdAt ?? null, updatedAt: doc.updatedAt ?? null,
+        studentUrl: doc.studentToken ? `${origin.origin}/s/${encodeURIComponent(doc.studentToken)}` : null,
+      })), page, total, pages: Math.ceil(total / 25) };
+    });
     register("create_plan", "Crear planificacion nueva. No reintentar automaticamente tras un resultado incierto.", { plan: planSchema }, false, async ({ plan: value }) => {
       const prescribedPlan = validatedPlan(value);
       const collection = getPlans();
