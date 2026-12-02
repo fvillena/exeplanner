@@ -20,6 +20,8 @@ await bundle.close();
 function editor(props = {}, api = {}, component = "TestApp") {
   const hooks = [];
   const timers = new Map();
+  const intervals = new Map();
+  const listeners = new Map();
   const requests = [];
   const urls = [];
   let cursor = 0;
@@ -46,7 +48,12 @@ function editor(props = {}, api = {}, component = "TestApp") {
         });
       }
     },
-    useEffectEvent: (callback) => callback,
+    useEffectEvent(callback) {
+      const index = cursor++;
+      if (!hooks[index]) hooks[index] = { callback, event: (...args) => hooks[index].callback(...args) };
+      hooks[index].callback = callback;
+      return hooks[index].event;
+    },
   };
   const credentials = { id: "plan-1", prescriberToken: "coach", studentToken: "student" };
   const storage = { getItem: () => null, removeItem() {} };
@@ -61,21 +68,27 @@ function editor(props = {}, api = {}, component = "TestApp") {
       logoutAdmin: api.logoutAdmin,
       getAdminPlans: api.getAdminPlans,
       deleteAdminPlan: api.deleteAdminPlan,
+      getPrescriberPlan: async (token) => {
+        if (api.getPrescriberPlan) return api.getPrescriberPlan(token);
+        return { prescribedPlan: props.serverPlan, prescriptionRevision: props.initialRevision || "revision-1", execution: props.initialExecution || {} };
+      },
       publishPlan: async (plan) => {
         requests.push({ method: "POST", plan });
-        return api.publishPlan ? api.publishPlan(plan) : credentials;
+        return api.publishPlan ? api.publishPlan(plan) : { ...credentials, prescriptionRevision: "revision-1" };
       },
-      updatePrescription: async (id, token, plan) => {
-        requests.push({ method: "PUT", id, token, plan });
-        return api.updatePrescription?.(plan);
+      updatePrescription: async (id, token, plan, revision) => {
+        requests.push({ method: "PUT", id, token, plan, revision });
+        return api.updatePrescription ? api.updatePrescription(plan) : { prescriptionRevision: "revision-next" };
       },
-      resetPrescriberExecution: async () => { requests.push({ method: "RESET" }); },
+      resetPrescriberExecution: async () => { requests.push({ method: "RESET" }); return api.resetPrescriberExecution?.(); },
     },
   };
   const context = vm.createContext({
     exports: {}, require: (name) => modules[name], structuredClone, URLSearchParams,
     localStorage: storage, sessionStorage: storage,
-    document: { getElementById: () => ({}), elementFromPoint: () => api.dropTarget },
+    document: { getElementById: () => ({}), elementFromPoint: () => api.dropTarget, visibilityState: "visible",
+      addEventListener: (name, fn) => listeners.set(name, fn), removeEventListener: (name) => listeners.delete(name),
+    },
     window: {
       confirm: api.confirm || (() => false),
       location: { pathname: "/", origin: "https://example.com", search: "" },
@@ -83,6 +96,9 @@ function editor(props = {}, api = {}, component = "TestApp") {
       innerHeight: 900, scrollBy() {},
       setTimeout: (callback, delay) => { const id = Symbol(); timers.set(id, { callback, delay }); return id; },
       clearTimeout: (id) => timers.delete(id),
+      setInterval: (callback, delay) => { const id = Symbol(); intervals.set(id, { callback, delay }); return id; },
+      clearInterval: (id) => intervals.delete(id),
+      addEventListener: (name, fn) => listeners.set(name, fn), removeEventListener: (name) => listeners.delete(name),
     },
   });
   vm.runInContext(compiled, context);
@@ -99,7 +115,8 @@ function editor(props = {}, api = {}, component = "TestApp") {
   };
   render();
   return {
-    requests, urls, timers, render,
+    requests, urls, timers, intervals, render, listeners,
+    get document() { return context.document; },
     get plan() { return hooks[0]; },
     find,
     move(kind, index, targetIndex) {
@@ -129,6 +146,10 @@ function editor(props = {}, api = {}, component = "TestApp") {
     },
     async retry() {
       find((node) => node.type === "button" && node.props.children.includes("Guardar")).props.onClick();
+      await this.flush();
+    },
+    async poll() {
+      for (const { callback } of intervals.values()) await callback();
       await this.flush();
     },
   };
@@ -425,6 +446,184 @@ test("PDF-only rendering never schedules a save", () => {
   const app = editor({ pdfOnly: true });
   assert.equal(app.timers.size, 0);
   assert.equal(app.requests.length, 0);
+});
+
+async function syncedEditor(api = {}) {
+  const original = editor();
+  original.change("Ana");
+  await original.save();
+  const data = { prescribedPlan: original.requests[0].plan, prescriptionRevision: "revision-1", execution: {} };
+  let remote = structuredClone(data);
+  const app = editor({ initialPlan: original.plan, serverPlan: data.prescribedPlan,
+    initialRevision: data.prescriptionRevision, sharedEditor: true, prescriberToken: "coach", planId: "plan-1",
+  }, { getPrescriberPlan: async () => structuredClone(remote), ...api });
+  return { app, data, setRemote: (value) => { remote = value; } };
+}
+
+test("prescriber polling applies external changes without saving them back", async () => {
+  const { app, data, setRemote } = await syncedEditor();
+  assert.equal([...app.intervals.values()][0].delay, 5000);
+  assert.equal(app.timers.size, 0);
+  setRemote({ ...data, prescribedPlan: { ...data.prescribedPlan, student: "Desde MCP" }, prescriptionRevision: "revision-2" });
+  await app.poll();
+  assert.equal(app.plan.student, "Desde MCP");
+  assert.equal(app.timers.size, 0);
+  assert.equal(app.requests.length, 0);
+  app.change("Desde web");
+  await app.save();
+  assert.equal(app.requests[0].revision, "revision-2");
+});
+
+test("external change preserves dirty draft and pauses autosave until confirmed reload", async () => {
+  let confirm = false;
+  const { app, data, setRemote } = await syncedEditor({ confirm: () => confirm });
+  app.change("Borrador local");
+  setRemote({ ...data, prescribedPlan: { ...data.prescribedPlan, student: "Desde MCP" }, prescriptionRevision: "revision-2" });
+  await app.poll();
+  assert.equal(app.plan.student, "Borrador local");
+  assert.equal(app.timers.size, 0);
+  assert.ok(app.find((node) => node.props.role === "alert"));
+  const reload = () => app.find((node) => node.type === "button" && node.props.children.includes("Cargar version del servidor")).props.onClick();
+  await reload(); await app.flush();
+  assert.equal(app.plan.student, "Borrador local");
+  confirm = true;
+  await reload(); await app.flush();
+  assert.equal(app.plan.student, "Desde MCP");
+  assert.equal(app.find((node) => node.props.role === "alert"), undefined);
+  assert.equal(app.requests.length, 0);
+});
+
+for (const status of [409, 428]) test(`${status} preserves local edits and blocks automatic and manual overwrite`, async () => {
+  const { app } = await syncedEditor({ updatePrescription: async () => { throw Object.assign(new Error("Conflicto"), { status }); } });
+  app.change("Cambio local");
+  await app.save();
+  assert.equal(app.requests.length, 1);
+  assert.equal(app.plan.student, "Cambio local");
+  app.change("Otro cambio local");
+  await app.save();
+  await app.retry();
+  assert.equal(app.requests.length, 1);
+  assert.ok(app.find((node) => node.props.role === "alert"));
+});
+
+test("polling ignores responses started before a save and skips hidden or saving tabs", async () => {
+  let resolveRead;
+  let reads = 0;
+  const { app, data } = await syncedEditor({ getPrescriberPlan: () => {
+    reads++;
+    return new Promise((resolve) => { resolveRead = resolve; });
+  } });
+  app.document.visibilityState = "hidden";
+  await app.poll();
+  assert.equal(reads, 0);
+  app.document.visibilityState = "visible";
+  const pending = app.poll();
+  app.change("Nueva edicion");
+  await app.save();
+  resolveRead({ ...data, prescribedPlan: { ...data.prescribedPlan, student: "Respuesta antigua" } });
+  await pending;
+  assert.equal(app.plan.student, "Nueva edicion");
+  assert.equal(app.find((node) => node.props.role === "alert"), undefined);
+});
+
+test("execution-only refresh leaves a pending prescription edit free to autosave", async () => {
+  const { app, data, setRemote } = await syncedEditor();
+  app.change("Edicion local");
+  setRemote({ ...data, execution: { "1:2:1": { sets: "7" } } });
+  await app.poll();
+  assert.equal(app.plan.student, "Edicion local");
+  assert.equal(app.timers.size, 1);
+  await app.save();
+  assert.deepEqual(app.requests.map((request) => request.method), ["PUT"]);
+});
+
+test("focus and visibility refresh safely, and a failed poll does not discard the draft", async () => {
+  let fail = true;
+  let reads = 0;
+  const { app, data } = await syncedEditor({ getPrescriberPlan: async () => {
+    reads++;
+    if (fail) throw new Error("Sin conexion");
+    return { ...data, prescribedPlan: { ...data.prescribedPlan, student: "Remoto" }, prescriptionRevision: "revision-2" };
+  } });
+  await app.listeners.get("focus")(); await app.flush();
+  assert.equal(app.plan.student, "Ana");
+  assert.ok(app.find((node) => node.props.role === "status" && node.props.className === "error-banner"));
+  fail = false;
+  app.document.visibilityState = "hidden";
+  await app.listeners.get("visibilitychange")(); await app.flush();
+  assert.equal(reads, 1);
+  app.document.visibilityState = "visible";
+  await app.listeners.get("visibilitychange")(); await app.flush();
+  assert.equal(app.plan.student, "Remoto");
+  assert.equal(app.timers.size, 0);
+});
+
+test("polling skips an in-flight save and preserves newer local edits", async () => {
+  let complete;
+  let reads = 0;
+  const { app } = await syncedEditor({ getPrescriberPlan: async () => { reads++; },
+    updatePrescription: () => new Promise((resolve) => { complete = resolve; }),
+  });
+  app.change("Guardando");
+  await app.save();
+  app.change("Cambio durante guardado");
+  await app.poll();
+  assert.equal(reads, 0);
+  complete({ prescriptionRevision: "revision-2" });
+  await app.flush();
+  assert.equal(app.plan.student, "Cambio durante guardado");
+  assert.equal(app.timers.size, 1);
+});
+
+test("remote refresh preserves selection by week number and session/exercise IDs", async () => {
+  const original = editor({ initialPlan: reorderPlan() });
+  original.change("Ana");
+  await original.save();
+  const remote = structuredClone(original.requests[0].plan);
+  const app = editor({ initialPlan: original.plan, serverPlan: remote, initialRevision: "revision-1",
+    sharedEditor: true, prescriberToken: "coach", planId: "plan-1",
+  }, { getPrescriberPlan: async () => ({ prescribedPlan: remote, prescriptionRevision: "revision-2" }) });
+  app.find((node) => node.type === "button" && node.props.children.flat(Infinity).some((child) => typeof child === "object" && child?.props?.children.includes("Sesion 20"))).props.onClick();
+  app.render();
+  remote.sessions.reverse();
+  remote.sessions.find((session) => session.id === 20).exercises.reverse();
+  await app.poll();
+  const selected = app.find((node) => node.type === "button" && node.props.className === "session-tab-active");
+  assert.ok(selected.props.children.flat(Infinity).some((child) => typeof child === "object" && child.props?.children.includes("Sesion 20")));
+  assert.equal(app.timers.size, 0);
+});
+
+test("explicit reload invalidates polling responses started while it was pending", async () => {
+  const pending = [];
+  const { app, data } = await syncedEditor({ getPrescriberPlan: () => new Promise((resolve) => pending.push(resolve)), confirm: () => true });
+  app.change("Borrador");
+  const check = app.poll();
+  pending.shift()({ ...data, prescriptionRevision: "revision-2" });
+  await check;
+  const reload = app.find((node) => node.type === "button" && node.props.children.includes("Cargar version del servidor")).props.onClick();
+  const overlappingPoll = app.poll();
+  pending.shift()({ ...data, prescribedPlan: { ...data.prescribedPlan, student: "Mas reciente" }, prescriptionRevision: "revision-3" });
+  await reload; await app.flush();
+  pending.shift()({ ...data, prescribedPlan: { ...data.prescribedPlan, student: "Antiguo" }, prescriptionRevision: "revision-2" });
+  await overlappingPoll;
+  assert.equal(app.plan.student, "Mas reciente");
+  assert.equal(app.find((node) => node.props.role === "alert"), undefined);
+});
+
+test("failed student rejection does not prevent pending prescription autosave", async () => {
+  const original = editor();
+  original.change("Ana"); await original.save();
+  const [weekNumber, sessionId, exerciseId] = [original.plan.weeks[0].number, original.plan.weeks[0].days[0].id, original.plan.weeks[0].days[0].exercises[0].id];
+  const app = editor({ initialPlan: original.plan, serverPlan: original.requests[0].plan, initialRevision: "revision-1",
+    sharedEditor: true, prescriberToken: "coach", planId: "plan-1",
+    initialExecution: { [`${weekNumber}:${sessionId}:${exerciseId}`]: { sets: "7" } },
+  }, { resetPrescriberExecution: async () => { throw new Error("Sin conexion"); } });
+  app.change("Cambio pendiente");
+  await app.find((node) => node.type === "button" && node.props.children.includes("Rechazar cambio del estudiante")).props.onClick();
+  await app.flush();
+  assert.equal(app.timers.size, 1);
+  await app.save();
+  assert.deepEqual(app.requests.map((request) => request.method), ["RESET", "PUT"]);
 });
 
 function reorderPlan() {

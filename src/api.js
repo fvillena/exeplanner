@@ -17,9 +17,9 @@ const request = async (path, options = {}) => {
   return data;
 };
 export const publishPlan = (plan) => request("/api/plans", { method: "POST", body: JSON.stringify(plan) });
-export const updatePrescription = (id, token, plan) => request(`/api/plans/${id}/prescription`, { method: "PUT", headers: { Authorization: `Bearer ${token}` }, body: JSON.stringify(plan) });
+export const updatePrescription = (id, token, plan, revision) => request(`/api/plans/${id}/prescription`, { method: "PUT", headers: { Authorization: `Bearer ${token}`, "If-Match": revision }, body: JSON.stringify(plan) });
 export const getStudentPlan = (token) => request(`/api/student/plans/${encodeURIComponent(token)}`);
-export const getPrescriberPlan = (token) => request(`/api/prescriber/plans/${encodeURIComponent(token)}`);
+export const getPrescriberPlan = (token) => request(`/api/prescriber/plans/${encodeURIComponent(token)}`, { cache: "no-store" });
 export const getPlanAccess = (token) => request(`/api/plans/access/${encodeURIComponent(token)}`);
 export const saveExecution = (token, payload) => request(`/api/student/plans/${encodeURIComponent(token)}/execution`, { method: "PATCH", body: JSON.stringify(payload) });
 export const saveSessionDate = (token, payload) => request(`/api/student/plans/${encodeURIComponent(token)}/session-date`, { method: "PATCH", body: JSON.stringify(payload) });

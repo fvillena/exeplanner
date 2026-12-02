@@ -470,7 +470,7 @@ function PrescriberPlanApp({ data }) {
     ? `${window.location.origin}/s/${encodeURIComponent(studentToken)}`
     : "";
   const prescriberUrl = `${window.location.origin}/p/${encodeURIComponent(prescriberToken)}`;
-  return <App initialPlan={plan} serverPlan={data.prescribedPlan} initialExecution={data.execution || {}} sharedEditor studentUrl={studentUrl} prescriberUrl={prescriberUrl} sharedAt={data.sharedAt} prescriberToken={prescriberToken} planId={data.id} />;
+  return <App initialPlan={plan} serverPlan={data.prescribedPlan} initialRevision={data.prescriptionRevision} initialExecution={data.execution || {}} sharedEditor studentUrl={studentUrl} prescriberUrl={prescriberUrl} sharedAt={data.sharedAt} prescriberToken={prescriberToken} planId={data.id} />;
 }
 
 function ReorderHandle({ kind, index, count, name, onMove }) {
@@ -792,7 +792,7 @@ function ExerciseLibrary({ sessionName, onAdd, onClose, modal = false }) {
     : <section className="exercise-library" aria-labelledby="exercise-library-title">{content}</section>;
 }
 
-function App({ initialPlan: providedPlan = null, serverPlan = null, initialExecution = {}, sharedEditor = false, studentUrl: providedStudentUrl = "", prescriberUrl: providedPrescriberUrl = "", sharedAt = "", prescriberToken = "", planId = "", pdfOnly = false }) {
+function App({ initialPlan: providedPlan = null, serverPlan = null, initialRevision = "", initialExecution = {}, sharedEditor = false, studentUrl: providedStudentUrl = "", prescriberUrl: providedPrescriberUrl = "", sharedAt = "", prescriberToken = "", planId = "", pdfOnly = false }) {
   const [plan, setPlan] = useState(() => {
     const storedPlan = !providedPlan && !sharedEditor
       ? sessionStorage.getItem("exeplanner-new-plan")
@@ -817,13 +817,18 @@ function App({ initialPlan: providedPlan = null, serverPlan = null, initialExecu
   const [shareState, setShareState] = useState({ loading: false, links: null, error: "" });
   const [shareCredentials, setShareCredentials] = useState(null);
   const [pdfState, setPdfState] = useState({ loading: false, error: "" });
-  const [savedServerPlan, setSavedServerPlan] = useState(serverPlan);
+  const [savedServerPlan, setSavedServerPlan] = useState(() => serverPlan ? toSchemaPlan(normalizePlan(serverPlan)) : null);
   const [studentExecution, setStudentExecution] = useState(initialExecution);
   const [librarySessionId, setLibrarySessionId] = useState(null);
+  const [serverRevision, setServerRevision] = useState(initialRevision);
+  const [remoteConflict, setRemoteConflict] = useState(false);
+  const [syncError, setSyncError] = useState("");
   const importRef = useRef(null);
   const initialPlanRef = useRef(plan);
   const savingRef = useRef(false);
   const failedSaveRef = useRef("");
+  const saveEpochRef = useRef(0);
+  const conflictRef = useRef(false);
   const studentUrl = providedStudentUrl || (shareCredentials ? `${window.location.origin}/s/${encodeURIComponent(shareCredentials.studentToken)}` : "");
   const prescriberUrl = providedPrescriberUrl || (shareCredentials ? `${window.location.origin}/p/${encodeURIComponent(shareCredentials.prescriberToken)}` : "");
   const hasUnsavedPrescriptionChanges = savedServerPlan
@@ -1229,14 +1234,16 @@ function App({ initialPlan: providedPlan = null, serverPlan = null, initialExecu
     URL.revokeObjectURL(a.href);
   };
   const sharePlan = async (automatic = false) => {
-    if (savingRef.current) return;
+    if (savingRef.current || conflictRef.current) return;
     savingRef.current = true;
+    saveEpochRef.current++;
     const publishedPlan = toSchemaPlan(plan);
     setShareState({ loading: true, links: null, error: "" });
     try {
       let result;
       if (sharedEditor) {
-        await updatePrescription(planId, prescriberToken, publishedPlan);
+        const saved = await updatePrescription(planId, prescriberToken, publishedPlan, serverRevision);
+        setServerRevision(saved.prescriptionRevision);
         // Only an explicit save resolves pending student suggestions.
         if (!automatic) await Promise.all(
           Object.keys(studentExecution).map((key) => {
@@ -1251,10 +1258,12 @@ function App({ initialPlan: providedPlan = null, serverPlan = null, initialExecu
         if (!automatic) setStudentExecution({});
         result = { id: planId, prescriberToken, studentToken: new URLSearchParams(window.location.search).get("student") };
       } else if (shareCredentials) {
-        await updatePrescription(shareCredentials.id, shareCredentials.prescriberToken, publishedPlan);
+        const saved = await updatePrescription(shareCredentials.id, shareCredentials.prescriberToken, publishedPlan, serverRevision);
+        setServerRevision(saved.prescriptionRevision);
         result = shareCredentials;
       } else {
         result = await publishPlan(publishedPlan);
+        setServerRevision(result.prescriptionRevision);
       }
       failedSaveRef.current = "";
       setSavedServerPlan(publishedPlan);
@@ -1267,6 +1276,10 @@ function App({ initialPlan: providedPlan = null, serverPlan = null, initialExecu
         window.history.replaceState(null, "", prescriberUrl);
       }
     } catch (error) {
+      if (error.status === 409 || error.status === 428) {
+        conflictRef.current = true;
+        setRemoteConflict(true);
+      }
       failedSaveRef.current = JSON.stringify(publishedPlan);
       setShareState({ loading: false, links: null, error: error.message });
     } finally {
@@ -1275,16 +1288,88 @@ function App({ initialPlan: providedPlan = null, serverPlan = null, initialExecu
   };
   const autoSavePlan = useEffectEvent(() => sharePlan(true));
   useEffect(() => {
-    if (pdfOnly || shareState.loading) return;
+    if (pdfOnly || shareState.loading || remoteConflict) return;
     if (!savedServerPlan && plan === initialPlanRef.current) return;
     const snapshot = JSON.stringify(toSchemaPlan(plan));
     if (snapshot === JSON.stringify(savedServerPlan) || snapshot === failedSaveRef.current) return;
     const timeout = window.setTimeout(() => autoSavePlan(), 800);
     return () => window.clearTimeout(timeout);
-  }, [plan, savedServerPlan, shareState.loading, pdfOnly]);
+  }, [plan, savedServerPlan, shareState.loading, pdfOnly, remoteConflict]);
+
+  const receiveRemotePlan = useEffectEvent((data, epoch, replaceLocal = false) => {
+    if (savingRef.current || epoch !== saveEpochRef.current) return;
+    if (!replaceLocal && data.prescriptionRevision === serverRevision) {
+      setStudentExecution(data.execution || {});
+      return;
+    }
+    if (!replaceLocal && (hasUnsavedPrescriptionChanges || conflictRef.current)) {
+      conflictRef.current = true;
+      setRemoteConflict(true);
+      return;
+    }
+    if (replaceLocal && hasUnsavedPrescriptionChanges && !window.confirm("Cargar la version del servidor descartara tus cambios locales sin guardar. Puedes exportarlos antes de continuar. ¿Continuar?")) return;
+    const next = normalizePlan(data.prescribedPlan);
+    saveEpochRef.current++;
+    syncNextEntityId(next);
+    const nextWeek = Math.max(0, next.weeks.findIndex((item) => item.number === week?.number));
+    const nextDay = Math.max(0, next.weeks[nextWeek].days.findIndex((item) => item.id === day?.id));
+    const nextExercise = Math.max(0, next.weeks[nextWeek].days[nextDay]?.exercises.findIndex((item) => item.id === selectedExercise?.id) ?? 0);
+    setWeekIndex(nextWeek);
+    setActiveDay(nextDay);
+    setActiveExercise(nextExercise);
+    setPlan(next);
+    // Compare the normalized editor representation, avoiding a save after remote hydration.
+    setSavedServerPlan(toSchemaPlan(next));
+    setServerRevision(data.prescriptionRevision);
+    setStudentExecution(data.execution || {});
+    failedSaveRef.current = "";
+    conflictRef.current = false;
+    setRemoteConflict(false);
+    setSyncError("");
+    setShareState({ loading: false, links: null, error: "" });
+  });
+  const syncToken = prescriberToken || shareCredentials?.prescriberToken;
+  useEffect(() => {
+    if (pdfOnly || !syncToken) return;
+    let active = true;
+    let pending = false;
+    const check = async () => {
+      if (!active || pending || savingRef.current || document.visibilityState === "hidden") return;
+      pending = true;
+      const epoch = saveEpochRef.current;
+      try {
+        const data = await getPrescriberPlan(syncToken);
+        if (active) { receiveRemotePlan(data, epoch); setSyncError(""); }
+      } catch {
+        if (active) setSyncError("No se pudo comprobar si hay cambios externos. Se reintentara automaticamente.");
+      } finally { pending = false; }
+    };
+    const timer = window.setInterval(check, 5000);
+    document.addEventListener("visibilitychange", check);
+    window.addEventListener("focus", check);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", check);
+      window.removeEventListener("focus", check);
+    };
+  }, [pdfOnly, syncToken]);
+  const loadRemotePlan = async () => {
+    if (savingRef.current || !syncToken) return;
+    const epoch = ++saveEpochRef.current;
+    try { receiveRemotePlan(await getPrescriberPlan(syncToken), epoch, true); }
+    catch { setSyncError("No se pudo cargar la version del servidor. Tus cambios locales se conservan."); }
+  };
   const resolveStudentChange = async (week, session, exercise, action) => {
+    if (savingRef.current || conflictRef.current) return;
+    savingRef.current = true;
+    saveEpochRef.current++;
+    setShareState((current) => ({ ...current, loading: true, error: "" }));
     const key = `${week}:${session}:${exercise}`;
     const actual = studentExecution[key];
+    let attemptedPlan = toSchemaPlan(plan);
+    let prescriptionPending = false;
+    try {
     if (action === "reset" || action === "accept") {
       if (action === "accept" && actual) {
         const nextPlan = {
@@ -1302,12 +1387,27 @@ function App({ initialPlan: providedPlan = null, serverPlan = null, initialExecu
           }),
         };
         const publishedPlan = toSchemaPlan(nextPlan);
-        await updatePrescription(planId, prescriberToken, publishedPlan);
+        attemptedPlan = publishedPlan;
         setPlan(nextPlan);
+        prescriptionPending = true;
+        const saved = await updatePrescription(planId, prescriberToken, publishedPlan, serverRevision);
+        prescriptionPending = false;
+        setServerRevision(saved.prescriptionRevision);
         setSavedServerPlan(publishedPlan);
       }
       await resetPrescriberExecution(planId, prescriberToken, { week, session, exercise });
       setStudentExecution((current) => { const next = { ...current }; delete next[key]; return next; });
+    }
+    } catch (error) {
+      if (prescriptionPending) failedSaveRef.current = JSON.stringify(attemptedPlan);
+      if (error.status === 409 || error.status === 428) {
+        conflictRef.current = true;
+        setRemoteConflict(true);
+      }
+      setShareState((current) => ({ ...current, error: error.message }));
+    } finally {
+      savingRef.current = false;
+      setShareState((current) => ({ ...current, loading: false }));
     }
   };
   const exportPdf = async () => {
@@ -1986,11 +2086,11 @@ function App({ initialPlan: providedPlan = null, serverPlan = null, initialExecu
               </button>
             )}
             {(!hasSavedPlan || shareState.loading) && (
-              <button className="dark-btn" onClick={() => sharePlan()} disabled={shareState.loading}>
+              <button className="dark-btn" onClick={() => sharePlan()} disabled={shareState.loading || remoteConflict}>
                 <Copy size={16} /> {shareState.loading ? "Guardando..." : "Guardar"}
               </button>
             )}
-            {hasSavedPlan && !shareState.loading && <span role="status">Todos los cambios guardados</span>}
+            {hasSavedPlan && !shareState.loading && !remoteConflict && <span role="status">Todos los cambios guardados</span>}
           </div>
         </header>
         <div className="page-wrap">
@@ -2052,6 +2152,11 @@ function App({ initialPlan: providedPlan = null, serverPlan = null, initialExecu
             </section>
           )}
           {shareState.error && <div className="error-banner">{shareState.error}</div>}
+          {syncError && <div className="error-banner" role="status">{syncError}</div>}
+          {remoteConflict && <div className="error-banner" role="alert">
+            <p>La planificacion cambio desde otro cliente. El guardado automatico esta pausado y tus cambios locales se conservan. Puedes exportarlos antes de cargar la version del servidor.</p>
+            <button className="outline-btn" onClick={loadRemotePlan} disabled={shareState.loading}>Cargar version del servidor</button>
+          </div>}
           {tab === "plan" ? (
             <>
               <section className="overview-grid">

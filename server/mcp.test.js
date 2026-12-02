@@ -8,6 +8,7 @@ import express from "express";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { createMcpRouter } from "./mcp.js";
+import { prescriptionRevision } from "./revision.js";
 
 const key = "mcp-test-key-not-a-real-secret-123456789";
 const origin = "https://planner.example.com";
@@ -105,7 +106,10 @@ const call = async (client, name, args) => {
   return { ...JSON.parse(response.content[0].text), isError: Boolean(response.isError) };
 };
 const create = (client, value = plan()) => call(client, "create_plan", { plan: value });
-const preview = (client, prescriber, value) => call(client, "preview_plan_update", { prescriber, plan: value });
+const preview = async (client, prescriber, value, expectedRevision) => {
+  const read = expectedRevision === undefined ? await call(client, "get_plan", { prescriber }) : null;
+  return call(client, "preview_plan_update", { prescriber, plan: value, expectedRevision: expectedRevision ?? read.revision ?? "0".repeat(64) });
+};
 
 test("biblioteca MCP busca, pagina y lee definiciones locales sin modificar planes", async (t) => {
   const { connect, docs } = await setup(t);
@@ -509,6 +513,37 @@ test("compare-and-swap detecta carrera sin cambiar timestamp y admite campos leg
   assert.deepEqual(docs[0].updatedAt, timestamp);
   assert.equal(docs[0].execution["1:1:2"].sets, "9");
   assert.equal(docs[0].prescribedPlan.name, "Cambio");
+});
+
+test("preview exige revision de lectura y rechaza candidatos basados en un origen antiguo sin firmar ni escribir", async (t) => {
+  const { connect, docs } = await setup(t);
+  const client = await connect();
+  const created = await create(client);
+  const read = await call(client, "get_plan", { prescriber: created.prescriberUrl });
+  const candidate = structuredClone(read.prescribedPlan);
+  candidate.name = "Candidato basado en lectura antigua";
+  assert.equal((await preview(client, created.prescriberUrl, candidate, prescriptionRevision(read.prescribedPlan))).code, "CONFLICT");
+  for (const expectedRevision of [undefined, "", "abc", "g".repeat(64), 123]) {
+    const result = await call(client, "preview_plan_update", {
+      prescriber: created.prescriberUrl, plan: candidate,
+      ...(expectedRevision === undefined ? {} : { expectedRevision }),
+    });
+    assert.equal(result.code, "INVALID_INPUT");
+    assert.equal(result.approvalToken, undefined);
+  }
+  docs[0].prescribedPlan.generalNotes = "Cambio concurrente web";
+  const before = structuredClone(docs[0]);
+  const conflict = await preview(client, created.prescriberUrl, candidate, read.revision);
+  assert.equal(conflict.code, "CONFLICT");
+  assert.equal(conflict.approvalToken, undefined);
+  assert.deepEqual(docs[0], before);
+  const fresh = await call(client, "get_plan", { prescriber: created.prescriberUrl });
+  const reconciled = { ...fresh.prescribedPlan, name: candidate.name };
+  assert.equal((await preview(client, created.prescriberUrl, reconciled, fresh.revision)).isError, false);
+  docs[0].execution["1:1:2"] = { sets: "7" };
+  const executionBefore = structuredClone(docs[0]);
+  assert.equal((await preview(client, created.prescriberUrl, reconciled, fresh.revision)).code, "CONFLICT");
+  assert.deepEqual(docs[0], executionBefore);
 });
 
 test("rotar clave invalida aprobaciones y base de datos ausente no escribe", async (t) => {
