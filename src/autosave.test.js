@@ -12,7 +12,7 @@ const bundle = await rolldown({
   input: entry,
   external: (id) => id !== entry,
   transform: { jsx: { runtime: "classic" } },
-   plugins: [{ name: "test-app", transform: (code) => `${code}\nexport { App as TestApp, AppRouter, LibraryView, ReorderHandle, StudentExerciseDescription, ExerciseLibrary, ExerciseAnimation, AdminView };` }],
+   plugins: [{ name: "test-app", transform: (code) => `${code}\nexport { App as TestApp, AppRouter, LibraryView, TopbarActions, ReorderHandle, StudentExerciseDescription, ExerciseLibrary, ExerciseAnimation, AdminView };` }],
 });
 const { output } = await bundle.generate({ format: "cjs" });
 const compiled = output[0].code;
@@ -839,6 +839,62 @@ test("short and empty descriptions do not offer expansion", () => {
       assert.equal(app.find((node) => typeof node.type === "function").props.children[0], description);
     }
   }
+});
+
+test("mobile actions toggle opens and closes without changing the plan", async () => {
+  const app = editor({ children: "Actions" }, {}, "TopbarActions");
+  const toggle = () => app.find((node) => node.props?.className === "outline-btn mobile-actions-toggle");
+  assert.equal(toggle().props["aria-expanded"], false);
+  assert.equal(toggle().props["aria-controls"], "planner-actions");
+  assert.equal(app.find((node) => node.props?.id === "planner-actions").props.className, "top-actions");
+  toggle().props.onClick();
+  app.render();
+  assert.equal(toggle().props["aria-expanded"], true);
+  assert.equal(app.find((node) => node.props?.id === "planner-actions").props.className, "top-actions is-open");
+  toggle().props.onClick();
+  app.render();
+  assert.equal(toggle().props["aria-expanded"], false);
+  assert.equal(app.listeners.has("pointerdown"), false);
+  await app.save();
+  assert.equal(app.requests.length, 0);
+});
+
+test("mobile actions close on Escape with focus restored, outside tap and action selection", () => {
+  const app = editor({}, {}, "TopbarActions");
+  const toggle = () => app.find((node) => node.props?.className === "outline-btn mobile-actions-toggle");
+  const open = () => { toggle().props.onClick(); app.render(); };
+  let focused = 0;
+  toggle().props.ref.current = { focus: () => focused++ };
+  app.find((node) => node.props?.className === "topbar-actions").props.ref.current = { contains: (target) => target === "inside" };
+  open();
+  app.listeners.get("keydown")({ key: "Tab" });
+  app.render();
+  assert.equal(toggle().props["aria-expanded"], true);
+  app.listeners.get("keydown")({ key: "Escape" });
+  app.render();
+  assert.equal(toggle().props["aria-expanded"], false);
+  assert.equal(focused, 1);
+  open();
+  app.listeners.get("pointerdown")({ target: "inside" });
+  app.render();
+  assert.equal(toggle().props["aria-expanded"], true);
+  app.listeners.get("pointerdown")({ target: "outside" });
+  app.render();
+  assert.equal(toggle().props["aria-expanded"], false);
+  for (const action of ["button", "a"]) {
+    open();
+    app.find((node) => node.props?.id === "planner-actions").props.onClick({ target: { closest: () => action } });
+    app.render();
+    assert.equal(toggle().props["aria-expanded"], false);
+  }
+});
+
+test("planner wraps existing actions in the responsive menu", () => {
+  const app = editor();
+  const actions = app.find((node) => node.type === app.componentType("TopbarActions"));
+  assert.ok(actions);
+  assert.ok(app.find((node) => node.props?.href === "/library", actions));
+  assert.ok(app.find((node) => node.type === "button" && node.props.children.includes(" Exportar"), actions));
 });
 
 test("library route renders a standalone read-only view without mounting the editor", async () => {

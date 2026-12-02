@@ -31,11 +31,13 @@ import {
   FileText,
   Flame,
   GripVertical,
+  Menu,
   Plus,
   Search,
   Settings2,
   Trash2,
   UserRound,
+  X,
 } from "lucide-react";
 import "./styles.css";
 import { loadExerciseLibrary, filterLibrary, libraryLabel, libraryLicenseUrl, exerciseGifUrl } from "./exercise-library.js";
@@ -697,6 +699,41 @@ function AdminView() {
         </> : <p className="empty-state">{hasFilters ? "No hay planificaciones que coincidan con los filtros." : "Todavía no hay planificaciones guardadas."}</p>)}
       </>}
     </main>
+  </div>;
+}
+
+function TopbarActions({ children }) {
+  const [open, setOpen] = useState(false);
+  const containerRef = useRef(null);
+  const toggleRef = useRef(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const closeOutside = (event) => {
+      if (!containerRef.current?.contains(event.target)) setOpen(false);
+    };
+    const closeOnEscape = (event) => {
+      if (event.key !== "Escape") return;
+      setOpen(false);
+      toggleRef.current?.focus();
+    };
+    document.addEventListener("pointerdown", closeOutside);
+    document.addEventListener("keydown", closeOnEscape);
+    return () => {
+      document.removeEventListener("pointerdown", closeOutside);
+      document.removeEventListener("keydown", closeOnEscape);
+    };
+  }, [open]);
+
+  return <div className="topbar-actions" ref={containerRef}>
+    <button type="button" className="outline-btn mobile-actions-toggle" ref={toggleRef}
+      aria-expanded={open} aria-controls="planner-actions" aria-label={open ? "Cerrar menú de acciones" : "Abrir menú de acciones"}
+      onClick={() => setOpen((value) => !value)}>
+      {open ? <X size={20} /> : <Menu size={20} />} Menú
+    </button>
+    <div id="planner-actions" className={`top-actions${open ? " is-open" : ""}`} onClick={(event) => {
+      if (event.target.closest("button, a")) setOpen(false);
+    }}>{children}</div>
   </div>;
 }
 
@@ -2069,7 +2106,7 @@ function App({ initialPlan: providedPlan = null, serverPlan = null, initialRevis
       <main className="main-content">
         <header className="topbar">
            <a className="brand topbar-brand" href="/"><div className="brand-mark"><Activity size={20} /></div><span>exe<span>planner</span></span></a>
-          <div className="top-actions">
+          <TopbarActions>
             <a className="outline-btn" href="/library" target="_blank" rel="noreferrer" aria-label="Explorar biblioteca (nueva pestaña)"><Dumbbell size={16} /> Biblioteca</a>
             <button className="outline-btn" onClick={() => window.location.assign("/")}>
               <Plus size={16} /> Nueva planificación
@@ -2104,7 +2141,7 @@ function App({ initialPlan: providedPlan = null, serverPlan = null, initialRevis
               </button>
             )}
             {hasSavedPlan && !shareState.loading && !remoteConflict && <span role="status">Todos los cambios guardados</span>}
-          </div>
+          </TopbarActions>
         </header>
         <div className="page-wrap">
           <section className={`page-heading ${sharedEditor ? "prescriber-page-heading" : ""}`}>
