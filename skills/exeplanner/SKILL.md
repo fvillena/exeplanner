@@ -1,6 +1,6 @@
 ---
 name: exeplanner
-description: Recaba del prescriptor la informacion del estudiante, disena, consulta, revisa y gestiona planificaciones de entrenamiento en Exeplanner mediante MCP. Usar al crear una rutina o plan, completar una ficha o perfil, preguntar que datos faltan, revisar sesiones, consultar progreso, copiar ejercicios o modificar una planificacion, aunque no se mencione Exeplanner por nombre.
+description: Recaba del prescriptor la informacion del estudiante, disena, consulta, revisa y gestiona planificaciones de entrenamiento en Exeplanner mediante MCP. Usar al crear una rutina o plan, completar una ficha o perfil, preguntar que datos faltan, revisar sesiones, consultar progreso, copiar ejercicios, asignar demostraciones o modificar una planificacion, aunque no se mencione Exeplanner por nombre.
 compatibility: Para Open WebUI con soporte de Agent Skills y herramientas del MCP de Exeplanner configuradas. Requiere importar o registrar el skill en el cliente; su presencia en el repositorio no lo instala automaticamente.
 ---
 
@@ -42,6 +42,16 @@ No digas que no faltan datos mientras haya campos sin abordar. Distingue ficha r
 - Usa la descripcion para instrucciones generales del ejercicio. La nota semanal admite tecnica, ritmo, respiracion, progresion, adaptaciones, precauciones, tolerancia y detalles para elegir o ajustar la carga. No se limita a la carga. Evita duplicaciones innecesarias.
 - Respeta los formatos del esquema. En el perfil, edad, peso, talla y grasa se envian como numeros en texto sin unidades, con punto decimal cuando corresponda: `32`, `90`, `179`, `24.5`. Las unidades implicitas son anos, kg, cm y porcentaje. Esto no impide escribir `10 kg` en la carga del ejercicio.
 
+## Demostraciones y medios
+
+- `search_exercises` y `get_exercise` pueden devolver `media.animationUrl` con la ruta local real de la animacion. Copiala literalmente; no construyas nombres de archivo a partir del ID ni deduzcas asociaciones por el nombre del ejercicio. Si no viene una ruta, no la inventes. La ruta es relativa al origen de Exeplanner, no al cliente MCP.
+- Al copiar un ejercicio de biblioteca a un plan, conserva su animacion disponible en `media.animationUrl`, asigna un ID local entero nuevo y adapta las dosis/semanas. No copies el ID del catalogo como ID local, `gif_path`, archivos ni datos base64. `media` pertenece a la definicion del ejercicio, nunca a las dosis semanales.
+- Para asignar o cambiar solo la demostracion de un ejercicio ya guardado, lee primero el destino con `get_plan`, consulta la biblioteca y selecciona una variante adecuada. Si el destino o la variante son ambiguos, aclara cual antes de escribir. Cambia exclusivamente `media.animationUrl`, conservando `media.imageUrl`, nombre, descripcion, tipo, IDs, dosis y demas datos. No borres ni vuelvas a crear el ejercicio. Usa la revision del destino y el flujo normal de preview/update; consultar la biblioteca no autoriza guardar.
+- Para quitar solo la animacion, elimina `animationUrl` y conserva `imageUrl`; omite `media` si no queda ninguna propiedad. No envies objetos vacios, `null` ni cadenas vacias. Cuando modifiques otros datos, conserva ambos campos de medios existentes: la actualizacion envia la prescripcion completa.
+- Los medios son opcionales; un ejercicio manual puede no tenerlos, y tambien puede recibir una demostracion de biblioteca sin convertirse en una copia de ese ejercicio. Respeta las atribuciones y la licencia separada de los medios; guardar una ruta no concede derechos de uso.
+- Consulta siempre el esquema actual. En esta fase `animationUrl` admite GIF locales en `/exercise-media/videos/`; el nombre de carpeta se conserva aunque contenga GIF. `imageUrl` admite rutas locales PNG/JPG/JPEG/WebP en `/exercise-media/images/` y se conserva para una futura imagen estatica del PDF. No inventes una estatica a partir del GIF ni copies una ruta animada a `imageUrl`. Las rutas tienen un maximo de 512 caracteres; no se aceptan URLs externas, consultas, traversal ni datos embebidos.
+- Actualmente la web muestra la animacion mediante «Ver demostracion»; videos reales, imagenes estaticas en PDF, carga de archivos y medios externos no estan implementados. No prometas esas capacidades ni afirmes que un archivo existe o que una demostracion se visualiza correctamente solo porque su ruta supera la validacion. Si el cliente no reconoce estos campos, refresca/reconecta la integracion para obtener el esquema vigente, sin eludir su validacion.
+
 ## Revisar antes de guardar
 
 1. Llama a `review_plan_completeness` con el borrador y las resoluciones explicitas pertinentes. Puedes revisar solo el perfil con sesiones vacias u omitidas si el esquema lo permite.
@@ -66,7 +76,7 @@ No digas que no faltan datos mientras haya campos sin abordar. Distingue ficha r
 
 - Sigue el comportamiento documentado de filtros y paginacion. No atribuyas identidad por similitud de nombres; confirma candidatos ambiguos antes de copiar datos o modificar planes. No presentes una pagina como el listado completo.
 - Para analizar evolucion, utiliza registros reales y explica sus limites. Diferencia prescripcion y ejecucion: un registro ausente no demuestra que no se entreno.
-- Distingue ejercicios encontrados en catalogo de propuestas propias. Respeta atribuciones y licencias. Para copiar, asigna IDs locales segun el MCP; no sustituyas IDs locales por IDs de catalogo ni copies medios al plan.
+- Distingue ejercicios encontrados en catalogo de propuestas propias. Respeta atribuciones y licencias. Para copiar, asigna IDs locales segun el MCP; no sustituyas IDs locales por IDs de catalogo. Puedes conservar las rutas opcionales de `media` segun el flujo anterior, nunca copiar los archivos al plan.
 - Al copiar entre planes, distingue origen y destino. No arrastres perfiles, datos de salud, ejecuciones o fechas que no se hayan solicitado y no sean necesarios.
 
 ## Resultados y respuesta

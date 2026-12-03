@@ -5,6 +5,7 @@ import { test } from "node:test";
 import vm from "node:vm";
 import { rolldown } from "rolldown";
 import * as exerciseLibrary from "./exercise-library.js";
+import * as exerciseMedia from "./exercise-media.js";
 import { jsPDF } from "jspdf";
 
 const entry = fileURLToPath(new URL("./main.jsx", import.meta.url));
@@ -12,7 +13,7 @@ const bundle = await rolldown({
   input: entry,
   external: (id) => id !== entry,
   transform: { jsx: { runtime: "classic" } },
-   plugins: [{ name: "test-app", transform: (code) => `${code}\nexport { App as TestApp, AppRouter, LibraryView, TopbarActions, ReorderHandle, StudentExerciseDescription, ExerciseLibrary, ExerciseAnimation, AdminView };` }],
+   plugins: [{ name: "test-app", transform: (code) => `${code}\nexport { App as TestApp, AppRouter, LibraryView, TopbarActions, ReorderHandle, StudentExerciseDescription, StudentSummaryView, ExerciseLibrary, ExerciseAnimation, ExerciseDemonstration, AdminView, normalizePlan, toSchemaPlan };` }],
 });
 const { output } = await bundle.generate({ format: "cjs" });
 const compiled = output[0].code;
@@ -25,6 +26,8 @@ function editor(props = {}, api = {}, component = "TestApp") {
   const listeners = new Map();
   const requests = [];
   const urls = [];
+  const downloads = [];
+  const alerts = [];
   let cursor = 0;
   let pendingEffects = [];
   let tree;
@@ -57,12 +60,14 @@ function editor(props = {}, api = {}, component = "TestApp") {
     },
   };
   const credentials = { id: "plan-1", prescriberToken: "coach", studentToken: "student" };
-  const storage = { getItem: () => null, removeItem() {} };
+  const stored = new Map();
+  const storage = { getItem: (key) => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value), removeItem: (key) => stored.delete(key) };
   const modules = {
     react,
     "react-dom/client": { createRoot: () => ({ render() {} }) },
      jspdf: { jsPDF: api.jsPDF }, qrcode: {}, "lucide-react": {}, "./styles.css": {},
      "./exercise-library.js": { ...exerciseLibrary, loadExerciseLibrary: api.loadExerciseLibrary || exerciseLibrary.loadExerciseLibrary },
+     "./exercise-media.js": exerciseMedia,
     "./api": {
       getAdminSession: api.getAdminSession,
       loginAdmin: api.loginAdmin,
@@ -86,13 +91,17 @@ function editor(props = {}, api = {}, component = "TestApp") {
   };
   const context = vm.createContext({
     exports: {}, require: (name) => modules[name], structuredClone, URLSearchParams,
+    Blob, URL: { createObjectURL: (blob) => { downloads.push(blob); return "blob:test"; }, revokeObjectURL() {} },
+    FileReader: class { readAsText(file) { this.result = file.text; this.onload(); } },
+    alert: (message) => alerts.push(message),
     localStorage: storage, sessionStorage: storage,
     document: { getElementById: () => ({}), elementFromPoint: () => api.dropTarget, visibilityState: "visible",
+      activeElement: api.activeElement, createElement: () => ({ click() {} }),
       addEventListener: (name, fn) => listeners.set(name, fn), removeEventListener: (name) => listeners.delete(name),
     },
     window: {
       confirm: api.confirm || (() => false),
-      location: { pathname: api.pathname || "/", origin: "https://example.com", search: "" },
+      location: { pathname: api.pathname || "/", origin: "https://example.com", search: "", assign: (url) => urls.push(url) },
       history: { replaceState: (...args) => urls.push(args[2]) },
       innerHeight: 900, scrollBy() {},
       setTimeout: (callback, delay) => { const id = Symbol(); timers.set(id, { callback, delay }); return id; },
@@ -107,6 +116,7 @@ function editor(props = {}, api = {}, component = "TestApp") {
     cursor = 0;
     pendingEffects = [];
     tree = context.exports[component](props);
+    if (api.mountRefs) api.mountRefs(tree);
     pendingEffects.forEach((effect) => effect());
   };
   const find = (predicate, node = tree) => {
@@ -116,7 +126,8 @@ function editor(props = {}, api = {}, component = "TestApp") {
   };
   render();
   return {
-    requests, urls, timers, intervals, render, listeners,
+    requests, urls, timers, intervals, render, listeners, downloads, alerts, stored,
+    unmount: () => hooks.forEach((hook) => hook?.cleanup?.()),
     componentType: (name) => context.exports[name],
     get document() { return context.document; },
     get plan() { return hooks[0]; },
@@ -660,7 +671,8 @@ test("PDF wraps load values within their cells and reserves space before rest, n
     for (const week of initialPlan.weeks) {
       week.days = week.days.slice(0, 1);
       week.days[0].exercises = week.days[0].exercises.slice(0, 2);
-      Object.assign(week.days[0].exercises[0], { load, rest: "90", notes: "Nota posterior" });
+       Object.assign(week.days[0].exercises[0], { load, rest: "90", notes: "Nota posterior" });
+       week.days[0].exercises[0].media = { animationUrl: "/exercise-media/videos/pdf-example.gif", imageUrl: "/exercise-media/images/pdf-example.png" };
     }
     const original = editor({ initialPlan });
     original.change("Ana PDF");
@@ -682,7 +694,8 @@ test("PDF wraps load values within their cells and reserves space before rest, n
           borders.push({ x1, y1, x2, y2, page: pdf.getCurrentPageInfo().pageNumber });
           return line(x1, y1, x2, y2, ...args);
         };
-        pdf.save = () => { saved = true; };
+         pdf.save = () => { saved = true; };
+         pdf.addImage = () => assert.fail("PDF must not render animation or static media in this phase");
         return pdf;
       },
     });
@@ -983,6 +996,8 @@ test("library adds independent editable copies with local IDs across weeks and s
     assert.equal(week.days[0].exercises[0], initialPlan.weeks[index].days[0].exercises[0]);
     assert.equal(week.days[0].exercises[3].type, "cardio");
     assert.equal(week.days[0].exercises[3].sets, "");
+    assert.equal(week.days[0].exercises[3].media.animationUrl, "/exercise-media/videos/0011-example.gif");
+    assert.equal(week.days[0].exercises[3].media.imageUrl, undefined);
   }
   add();
   assert.notEqual(app.plan.weeks[0].days[0].exercises[4].id, firstId);
@@ -997,7 +1012,219 @@ test("library adds independent editable copies with local IDs across weeks and s
   assert.equal(saved.description, record.description);
   assert.equal(saved.type, "cardio");
   assert.equal(saved.gif_path, undefined);
+  assert.equal(saved.media.animationUrl, "/exercise-media/videos/0011-example.gif");
+  assert.ok(saved.plan.every((prescription) => !Object.hasOwn(prescription, "media")));
   assert.equal(saved.plan.length, 2);
+});
+
+const animationUrl = "/exercise-media/videos/0001-example.gif";
+const imageUrl = "/exercise-media/images/0001-example.webp";
+const otherAnimationUrl = "/exercise-media/videos/0002-other.gif";
+const animationRecord = { id: "0001", name: "Catalog name", gif_path: "videos/0001-example.gif" };
+const plain = (value) => JSON.parse(JSON.stringify(value));
+const textButton = (app, label) => app.find((node) => node.type === "button" &&
+  (node.props["aria-label"] === label || (label === "Cambiar" && node.props["aria-label"] === "Cambiar animación") || node.props.children.includes(label)));
+const pressText = (app, label) => {
+  const button = textButton(app, label);
+  assert.ok(button, `Missing button: ${label}`);
+  assert.notEqual(button.props.disabled, true);
+  button.props.onClick();
+  app.render();
+};
+const animationSelector = (app) => app.find((node) => node.type === app.componentType("ExerciseLibrary") && typeof node.props.onSelectAnimation === "function");
+
+function mediaPlan() {
+  const plan = reorderPlan();
+  plan.studentProfile = { age: "", sex: "", weight: "", height: "", bodyFat: "", injuries: "", medicalNotes: "", caseDescription: "", goal: "" };
+  for (const week of plan.weeks) {
+    Object.assign(week.days[0].exercises[0], { description: "Prescribed instructions", media: { animationUrl, imageUrl } });
+    week.days[0].exercises[1].name = week.days[0].exercises[0].name;
+  }
+  return plan;
+}
+
+test("media survives conversion, JSON export/import and duplication without leaking into weekly doses", async () => {
+  const app = editor({ initialPlan: mediaPlan() });
+  const toSchemaPlan = app.componentType("toSchemaPlan");
+  const normalizePlan = app.componentType("normalizePlan");
+  const schema = toSchemaPlan(app.plan);
+  const restored = normalizePlan(schema);
+  assert.deepEqual(plain(toSchemaPlan(restored)), plain(schema));
+  assert.equal(schema.version, 2);
+  for (const week of restored.weeks) {
+    assert.deepEqual(plain(week.days[0].exercises[0].media), { animationUrl, imageUrl });
+    assert.equal(week.days[0].exercises[0].id, 11);
+    assert.equal(week.days[0].exercises[1].media, undefined);
+  }
+  const exercise = schema.sessions[0].exercises[0];
+  assert.ok(exercise.plan.every((dose) => !Object.hasOwn(dose, "media")));
+  assert.deepEqual(Array.from(exercise.plan, (dose) => dose.load), ["1 kg", "2 kg"]);
+  assert.doesNotMatch(JSON.stringify(schema), /gif_path|gifUrl|videoUrl|base64/);
+  pressText(app, " Exportar");
+  const exported = JSON.parse(await app.downloads[0].text());
+  assert.deepEqual(exported, plain(schema));
+  const imported = editor();
+  imported.find((node) => node.type === "input" && node.props.type === "file").props.onChange({ target: { files: [{ text: JSON.stringify(exported) }] } });
+  imported.render();
+  assert.deepEqual(plain(toSchemaPlan(imported.plan)), exported);
+  await imported.save();
+  assert.deepEqual(plain(imported.requests[0].plan), exported);
+  pressText(app, " Duplicar planificación");
+  const storedPlan = JSON.parse(app.stored.get("exeplanner-new-plan"));
+  assert.deepEqual(plain(toSchemaPlan(storedPlan)), plain(schema));
+  assert.equal(app.requests.length, 0);
+});
+
+test("invalid imported media or media in weekly prescriptions leaves the draft and save queue untouched", () => {
+  const invalidMedia = [null, {}, [], "gif", { animationUrl: "" }, { imageUrl: "" }, { gifUrl: animationUrl },
+    { animationUrl, extra: true }, { animationUrl: "https://evil.example/a.gif" }, { imageUrl: "/exercise-media/images/a.svg" }];
+  const app = editor({ initialPlan: mediaPlan() });
+  const before = app.plan;
+  const schema = plain(app.componentType("toSchemaPlan")(before));
+  for (const media of invalidMedia) {
+    const imported = structuredClone(schema);
+    imported.sessions[0].exercises[0].media = media;
+    app.find((node) => node.type === "input" && node.props.type === "file").props.onChange({ target: { files: [{ text: JSON.stringify(imported) }] } });
+    app.render();
+    assert.equal(app.plan, before);
+    assert.equal(app.timers.size, 0);
+  }
+  schema.sessions[0].exercises[0].plan[0].media = { animationUrl };
+  app.find((node) => node.type === "input" && node.props.type === "file").props.onChange({ target: { files: [{ text: JSON.stringify(schema) }] } });
+  app.render();
+  assert.equal(app.plan, before);
+  assert.equal(app.alerts.length, invalidMedia.length + 1);
+  assert.equal(app.requests.length, 0);
+});
+
+test("animation selector cancellation and selecting the same or an unsafe path never save", async () => {
+  const app = editor({ initialPlan: mediaPlan() });
+  const before = app.plan;
+  pressText(app, "Cambiar");
+  assert.equal(animationSelector(app).props.onAdd, undefined);
+  animationSelector(app).props.onClose(); app.render();
+  assert.equal(app.plan, before);
+  pressText(app, "Cambiar");
+  animationSelector(app).props.onSelectAnimation(animationRecord); app.render();
+  assert.equal(app.plan, before);
+  pressText(app, "Cambiar");
+  animationSelector(app).props.onSelectAnimation({ ...animationRecord, gif_path: "videos/../unsafe.gif" }); app.render();
+  assert.equal(app.plan, before);
+  await app.save();
+  assert.equal(app.requests.length, 0);
+});
+
+test("changing and removing an animation preserves static media, IDs, names and weekly doses", async () => {
+  const initialPlan = mediaPlan();
+  const app = editor({ initialPlan });
+  pressText(app, "Cambiar");
+  animationSelector(app).props.onSelectAnimation({ ...animationRecord, gif_path: "videos/0002-other.gif" }); app.render();
+  assert.equal(animationSelector(app), undefined);
+  for (const [index, week] of app.plan.weeks.entries()) {
+    assert.deepEqual(plain(week.days[0].exercises[0]), { ...initialPlan.weeks[index].days[0].exercises[0], media: { animationUrl: otherAnimationUrl, imageUrl } });
+    assert.equal(week.days[0].exercises[1], initialPlan.weeks[index].days[0].exercises[1]);
+    assert.equal(week.days[1], initialPlan.weeks[index].days[1]);
+  }
+  assert.equal(app.requests.length, 0);
+  assert.equal([...app.timers.values()][0].delay, 800);
+  await app.save();
+  assert.deepEqual(app.requests.map((request) => request.method), ["POST"]);
+  pressText(app, "Quitar animación");
+  for (const week of app.plan.weeks) assert.deepEqual(plain(week.days[0].exercises[0].media), { imageUrl });
+  await app.save();
+  assert.deepEqual(app.requests.map((request) => request.method), ["POST", "PUT"]);
+  assert.deepEqual(plain(app.requests[1].plan.sessions[0].exercises[0].media), { imageUrl });
+  assert.ok(!app.requests.some((request) => request.method === "RESET"));
+});
+
+test("animation-only updates of a published plan use ordinary autosave and retain pending student execution", async () => {
+  const initialPlan = mediaPlan();
+  const schema = editor({ initialPlan }).componentType("toSchemaPlan")(initialPlan);
+  const app = editor({ initialPlan, serverPlan: schema, initialRevision: "media-revision", sharedEditor: true,
+    prescriberToken: "coach", planId: "plan-1", initialExecution: { "1:10:11": { sets: "7" } },
+  });
+  assert.equal(app.timers.size, 0);
+  pressText(app, "Cambiar");
+  animationSelector(app).props.onSelectAnimation({ ...animationRecord, gif_path: "videos/0002-other.gif" }); app.render();
+  await app.save();
+  assert.deepEqual(app.requests.map((request) => request.method), ["PUT"]);
+  assert.equal(app.requests[0].revision, "media-revision");
+  assert.deepEqual(plain(app.requests[0].plan.sessions[0].exercises[0].media), { animationUrl: otherAnimationUrl, imageUrl });
+  assert.ok(textButton(app, "Rechazar cambio del estudiante"));
+});
+
+test("library additions without a safe GIF do not invent media metadata", async () => {
+  for (const gif_path of [undefined, "videos/../unsafe.gif", "https://evil.example/a.gif"]) {
+    const app = editor({ initialPlan: reorderPlan() });
+    pressText(app, " Añadir desde biblioteca");
+    app.find((node) => node.type === app.componentType("ExerciseLibrary")).props.onAdd({ ...animationRecord, gif_path }); app.render();
+    for (const week of app.plan.weeks) assert.equal(Object.hasOwn(week.days[0].exercises.at(-1), "media"), false);
+    await app.save();
+    assert.equal(Object.hasOwn(app.requests[0].plan.sessions[0].exercises.at(-1), "media"), false);
+  }
+});
+
+test("animation selection follows captured session and exercise IDs after reordering and selection changes", () => {
+  const app = editor({ initialPlan: reorderPlan() });
+  pressText(app, "Elegir de la biblioteca");
+  const select = animationSelector(app).props.onSelectAnimation;
+  app.move("exercise", 0, 2);
+  app.move("session", 0, 2);
+  app.find((node) => node.type === "button" && node.props.className === "" && node.props.children.flat(Infinity).some((child) => child?.props?.children.includes("Sesion 20"))).props.onClick();
+  app.render();
+  select(animationRecord); app.render();
+  for (const week of app.plan.weeks) {
+    const session = week.days.find((day) => day.id === 10);
+    assert.equal(session.exercises.find((exercise) => exercise.id === 11).media.animationUrl, animationUrl);
+    assert.ok(session.exercises.filter((exercise) => exercise.id !== 11).every((exercise) => !exercise.media));
+    assert.ok(week.days.filter((day) => day.id !== 10).every((day) => day.exercises.every((exercise) => !exercise.media)));
+  }
+});
+
+test("a deleted selector target cannot assign animation to another exercise", async () => {
+  const app = editor({ initialPlan: reorderPlan() });
+  pressText(app, "Elegir de la biblioteca");
+  const select = animationSelector(app).props.onSelectAnimation;
+  pressText(app, " Eliminar ejercicio");
+  await app.save();
+  const before = app.plan;
+  select(animationRecord); app.render();
+  assert.equal(app.plan, before);
+  assert.equal(app.timers.size, 0);
+  assert.ok(app.plan.weeks.every((week) => week.days[0].exercises.every((exercise) => !exercise.media)));
+});
+
+test("removing the only animation omits media and invalid persisted animation can be removed without losing static media", () => {
+  for (const media of [{ animationUrl }, { animationUrl: "https://evil.example/a.gif", imageUrl }]) {
+    const plan = reorderPlan();
+    for (const week of plan.weeks) week.days[0].exercises[0].media = { ...media };
+    const app = editor({ initialPlan: plan });
+    assert.equal(app.find((node) => node.type === "img"), undefined);
+    pressText(app, "Quitar animación");
+    for (const week of app.plan.weeks) {
+      const exercise = week.days[0].exercises[0];
+      if (media.imageUrl) assert.deepEqual(plain(exercise.media), { imageUrl });
+      else assert.equal(Object.hasOwn(exercise, "media"), false);
+    }
+  }
+});
+
+test("library demonstration mode filters without selection and disables records without safe animations", async () => {
+  const selected = [];
+  const records = [animationRecord, { id: "2", name: "Unsafe", gif_path: "videos/../evil.gif" }, { id: "3", name: "Missing" }];
+  const app = editor({ onSelectAnimation: (record) => selected.push(record) }, { loadExerciseLibrary: async () => records }, "ExerciseLibrary");
+  await app.flush();
+  assert.equal(textButton(app, "Añadir a la sesión"), undefined);
+  for (const record of records) {
+    const card = app.find((node) => node.type === "article" && node.props.key === record.id);
+    const button = app.find((node) => node.type === "button" && node.props.children.includes("Usar como demostración"), card);
+    assert.equal(button.props.disabled, record !== animationRecord);
+  }
+  app.find((node) => node.type === "input").props.onChange({ target: { value: "Catalog" } }); app.render();
+  assert.deepEqual(selected, []);
+  pressText(app, "Usar como demostración");
+  assert.deepEqual(selected, [animationRecord]);
+  assert.equal(app.requests.length, 0);
 });
 
 test("manual exercise creation still uses defaults rather than the click event", () => {
@@ -1179,6 +1406,104 @@ test("GIF preview rejects missing, external and traversal paths", () => {
     const app = editor({ record }, {}, "ExerciseAnimation");
     assert.equal(app.find((node) => node.type === "img"), undefined);
     assert.equal(app.find((node) => node.type === "button"), undefined);
+  }
+});
+
+test("shared media validation accepts independent local paths and rejects unsafe or unsupported values", () => {
+  for (const media of [{ animationUrl }, { imageUrl }, { animationUrl, imageUrl }]) assert.equal(exerciseMedia.isValidExerciseMedia(media), true);
+  assert.equal(exerciseMedia.animationUrlPattern.test(animationUrl), true);
+  assert.equal(exerciseMedia.imageUrlPattern.test(imageUrl), true);
+  for (const extension of ["png", "jpg", "jpeg", "webp"]) assert.equal(exerciseMedia.isValidImageUrl(`/exercise-media/images/a.${extension}`), true);
+  const invalid = [undefined, null, "", 1, {}, [], "https://evil.example/a.gif", "//evil.example/a.gif", "data:image/gif;base64,abc",
+    "/exercise-media/videos/../a.gif", "/exercise-media/videos/%61.gif", "/exercise-media/videos/a.gif?x=1", "/exercise-media/videos/a.gif#x",
+    "/exercise-media/videos/a.mp4", "/exercise-media/videos/a.webm", "/exercise-media/videos/a.svg", "/exercise-media/videos/a.GIF",
+    "/exercise-media/videos/a\\b.gif", `/exercise-media/videos/${"a".repeat(512)}.gif`];
+  for (const value of invalid) {
+    assert.equal(exerciseMedia.isValidAnimationUrl(value), false, `animation: ${String(value)}`);
+    assert.equal(exerciseMedia.isValidExerciseMedia({ animationUrl: value }), false);
+  }
+  for (const value of [...invalid, animationUrl, "/exercise-media/images/a.gif", `/exercise-media/images/${"a".repeat(512)}.png`]) {
+    assert.equal(exerciseMedia.isValidImageUrl(value), false, `image: ${String(value)}`);
+  }
+  for (const media of [undefined, null, {}, [], "media", { animationUrl, extra: true }, { imageUrl, animationUrl: null }, { gif_path: "videos/a.gif" }]) {
+    assert.equal(exerciseMedia.isValidExerciseMedia(media), false);
+  }
+  assert.equal(exerciseMedia.isValidAnimationUrl(`/exercise-media/videos/${"a".repeat(485)}.gif`), true);
+  assert.equal(exerciseMedia.isValidAnimationUrl(`/exercise-media/videos/${"a".repeat(486)}.gif`), false);
+});
+
+test("direct animation URLs validate before rendering and reset load errors when the URL changes", () => {
+  const props = { url: animationUrl, name: "Prescribed name" };
+  const app = editor(props, {}, "ExerciseAnimation");
+  assert.equal(app.find((node) => node.type === "img").props.alt, "Demostración de Prescribed name");
+  app.find((node) => node.type === "img").props.onError(); app.render();
+  assert.ok(app.find((node) => node.props?.role === "status"));
+  props.url = otherAnimationUrl; app.render(); app.render();
+  assert.equal(app.find((node) => node.type === "img").props.src, otherAnimationUrl);
+  assert.equal(app.find((node) => node.props?.role === "status"), undefined);
+  for (const url of ["https://evil.example/a.gif", "/exercise-media/videos/../a.gif", imageUrl, ""]) {
+    props.url = url; app.render();
+    assert.equal(app.find((node) => node.type === "img"), undefined);
+  }
+});
+
+test("student demonstrations open only on demand, do not load the catalog and preserve execution controls", async () => {
+  const plan = mediaPlan();
+  plan.weeks[0].days[0].exercises[0].description = "Long prescribed description. ".repeat(20);
+  plan.weeks[0].days[0].exercises[1].media = { imageUrl };
+  plan.weeks[0].days[0].exercises[2].media = { animationUrl: "https://evil.example/a.gif" };
+  let catalogLoads = 0;
+  const app = editor({ plan, initialExecution: { "1:10:11": { sets: "7", studentComment: "Keep this" } }, initialSessionDates: { "1:10": "2026-12-01" }, token: "student" }, {
+    loadExerciseLibrary: async () => { catalogLoads++; throw new Error("Student must not request the catalog"); },
+  }, "StudentSummaryView");
+  const row = (id) => app.find((node) => node.type === "tr" && node.props.key === id);
+  assert.equal(app.find((node) => node.type === app.componentType("ExerciseDemonstration")), undefined);
+  assert.equal(app.find((node) => node.type === "img"), undefined);
+  for (const id of [12, 13]) assert.equal(app.find((node) => node.type === "button" && node.props.children.includes("Ver demostración"), row(id)), undefined);
+  const description = app.find((node) => node.type === app.componentType("StudentExerciseDescription"), row(11));
+  assert.equal(description.props.description, plan.weeks[0].days[0].exercises[0].description);
+  pressText(app, "Ver demostración");
+  const demonstration = app.find((node) => node.type === app.componentType("ExerciseDemonstration"));
+  assert.equal(demonstration.props.url, animationUrl);
+  assert.equal(demonstration.props.name, "Ejercicio 11");
+  assert.equal(app.find((node) => node.type === app.componentType("ExerciseLibrary")), undefined);
+  demonstration.props.onClose(); app.render();
+  assert.equal(app.find((node) => node.type === app.componentType("ExerciseDemonstration")), undefined);
+  app.find((node) => node.type === "button" && node.props.title === "Registrar Ejercicio 11 en la semana 1").props.onClick(); app.render();
+  assert.equal(app.find((node) => node.type === "input" && node.props.placeholder === "Series").props.value, "7");
+  assert.equal(app.find((node) => node.type === "textarea").props.value, "Keep this");
+  pressText(app, "Cancelar");
+  pressText(app, "Ver demostración");
+  assert.ok(app.find((node) => node.type === app.componentType("ExerciseDemonstration")));
+  await app.flush();
+  assert.equal(catalogLoads, 0);
+  assert.equal(app.requests.length, 0);
+});
+
+test("demonstration dialog supports visible close, Escape, attribution and safe focus restoration", () => {
+  for (const isConnected of [true, false]) {
+    const events = [];
+    let closes = 0;
+    const dialog = { open: false, showModal() { this.open = true; events.push("open"); }, close() { this.open = false; events.push("close"); } };
+    const app = editor({ url: animationUrl, name: "Prescribed name", onClose: () => closes++ }, {
+      activeElement: { isConnected, focus: () => events.push("restore") },
+      mountRefs(tree) {
+        tree.props.ref.current = dialog;
+        const button = tree.props.children[0].props.children.find((node) => node?.type === "button");
+        button.props.ref.current = { focus: () => events.push("focus-close") };
+      },
+    }, "ExerciseDemonstration");
+    assert.deepEqual(events, ["open", "focus-close"]);
+    const element = app.find((node) => node.type === "dialog");
+    assert.ok(app.find((node) => node.props.id === element.props["aria-labelledby"]));
+    assert.equal(app.find((node) => node.type === app.componentType("ExerciseAnimation")).props.url, animationUrl);
+    assert.ok(app.find((node) => node.type === "a" && node.props.href === exerciseLibrary.libraryLicenseUrl));
+    element.props.onCancel({ preventDefault: () => events.push("prevent-cancel") });
+    assert.equal(closes, 1);
+    pressText(app, "Cerrar demostración");
+    assert.equal(closes, 2);
+    app.unmount();
+    assert.deepEqual(events, ["open", "focus-close", "prevent-cancel", "close", ...(isConnected ? ["restore"] : [])]);
   }
 });
 

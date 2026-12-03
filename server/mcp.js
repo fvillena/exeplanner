@@ -5,6 +5,8 @@ import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { loadServerExerciseLibrary, filterLibrary, libraryLabel } from "./exercise-library.js";
+import { exerciseGifUrl } from "../src/exercise-library.js";
+import { animationUrlPattern, imageUrlPattern, isValidAnimationUrl } from "../src/exercise-media.js";
 
 const text = (max = 10000) => z.string().max(max).default("");
 const profileFields = [
@@ -39,6 +41,13 @@ const weeklySchema = z.object({
   intensity: text(200).describe("Criterio de esfuerzo comprensible, por ejemplo ritmo conversacional; completar cuando aplique"),
   notes: text().describe("Indicaciones adicionales del ejercicio para esa semana: tecnica, ritmo, respiracion, progresion, adaptaciones, precauciones y condiciones de tolerancia. Tambien puede ampliar la carga o sus criterios de eleccion, pero no se limita a ella. Usar para explicaciones extensas y mantener load corto"),
 }).strict();
+const animationUrl = z.string().max(512).regex(animationUrlPattern);
+const imageUrl = z.string().max(512).regex(imageUrlPattern);
+const mediaGuidance = "media es opcional y estructural del ejercicio, nunca de la dosis semanal. Objeto estricto no vacio con animationUrl (GIF) y/o imageUrl (PNG/JPG/JPEG/WebP estatica), hasta 512 caracteres cada ruta. Rutas relativas a la raiz del origen publico de la aplicacion, no del conector ni del equipo cliente; sin URLs externas, consultas, fragmentos, escapes ni datos embebidos. Copiar literalmente media.animationUrl devuelta por biblioteca, nunca inferirla del ID. No se comprueba existencia ni se descargan archivos. imageUrl se conserva para un PDF futuro, no se renderiza actualmente. Ambos campos son independientes: al cambiar o quitar animationUrl conservar imageUrl; omitir media si no queda ningun campo. No es obligatorio asociar medios a ejercicios manuales. Al actualizar se reemplaza la prescripcion completa: conservar todos los campos ajenos al cambio, IDs, descripciones y dosis. Para asociar animacion a uno existente cambiar solo media.animationUrl mediante get_plan > preview_plan_update con expectedRevision > update_plan; al crear una copia asignar ID local entero nuevo. Los medios de biblioteca mantienen atribucion y licencia separada; no se copian archivos ni se incluyen medios en PDF.";
+const mediaSchema = z.union([
+  z.object({ animationUrl, imageUrl: imageUrl.optional() }).strict(),
+  z.object({ animationUrl: animationUrl.optional(), imageUrl }).strict(),
+]).describe(mediaGuidance);
 const planSchema = z.object({
   version: z.literal(2), name: text(256).describe("Nombre de la planificacion"), student: text(256).describe("Nombre del estudiante confirmado por el usuario"),
   studentProfile: z.object(Object.fromEntries(profileFields.map(({ field, description }) => [
@@ -50,6 +59,7 @@ const planSchema = z.object({
     id, name: text(256), exercises: z.array(z.object({
       id, name: z.string().trim().min(1).max(256), description: text().describe("Instrucciones completas del ejercicio y adaptaciones pertinentes"),
       type: z.enum(["strength", "cardio", "mobility"]).default("strength"),
+      media: mediaSchema.optional(),
       order: id.optional(), plan: z.array(weeklySchema).min(1).max(52),
     }).strict()).max(100),
   }).strict()).min(1).max(50),
@@ -264,14 +274,18 @@ export function createMcpRouter({ getPlans, apiKey, publicOrigin, now = Date.now
         }
       });
     };
-    const libraryExercise = (record) => ({
-      id: record.id, name: record.name, description: record.description,
-      category: record.category, categoryLabel: libraryLabel(record.category),
-      equipment: record.equipment, equipmentLabel: libraryLabel(record.equipment),
-      target: record.target, targetLabel: libraryLabel(record.target),
-      type: record.category === "cardio" ? "cardio" : "strength",
-    });
-    register("search_exercises", "Consultar la biblioteca local de ejercicios sin modificar planes. Busca todas las palabras de query en nombres originales, instrucciones en espanol y etiquetas de region, equipo y musculo en ingles/espanol; ignora mayusculas, acentos y n/ene con tilde. No traduce automaticamente nombres ni usa sinonimos. category, equipment y target son filtros exactos por los valores de filterOptions devueltos y se combinan con AND. Sin filtros devuelve la primera pagina y las opciones disponibles. Resultados completos de 25 por pagina; usar get_exercise con el ID de catalogo para recuperar una definicion. Para copiar a un plan, asignar ID local entero nuevo sin colision, conservar IDs existentes, adaptar las semanas y dosis y usar preview_plan_update/update_plan con enlace de prescriptor del destino. Nunca usar el ID de catalogo como ID local ni copiar medios al plan/PDF. La consulta no escribe ni anade ejercicios automaticamente.", {
+    const libraryExercise = (record) => {
+      const animationUrl = exerciseGifUrl(record);
+      return {
+        id: record.id, name: record.name, description: record.description,
+        category: record.category, categoryLabel: libraryLabel(record.category),
+        equipment: record.equipment, equipmentLabel: libraryLabel(record.equipment),
+        target: record.target, targetLabel: libraryLabel(record.target),
+        type: record.category === "cardio" ? "cardio" : "strength",
+        ...(isValidAnimationUrl(animationUrl) ? { media: { animationUrl } } : {}),
+      };
+    };
+    register("search_exercises", `Consultar la biblioteca local de ejercicios sin modificar planes. Busca todas las palabras de query en nombres originales, instrucciones en espanol y etiquetas de region, equipo y musculo en ingles/espanol; ignora mayusculas, acentos y n/ene con tilde. No traduce automaticamente nombres ni usa sinonimos. category, equipment y target son filtros exactos por los valores de filterOptions devueltos y se combinan con AND. Sin filtros devuelve la primera pagina y las opciones disponibles. Resultados completos de 25 por pagina; usar get_exercise con el ID de catalogo para recuperar una definicion. Para copiar a un plan, asignar ID local entero nuevo sin colision, conservar IDs existentes y adaptar semanas y dosis. Nunca usar el ID de catalogo como ID local. La consulta no escribe ni anade ejercicios automaticamente. ${mediaGuidance}`, {
       query: z.string().max(200).default(""), category: z.string().max(100).default(""),
       equipment: z.string().max(100).default(""), target: z.string().max(100).default(""),
       page: z.number().int().positive().max(Math.floor(Number.MAX_SAFE_INTEGER / 25)).default(1),
@@ -285,7 +299,7 @@ export function createMcpRouter({ getPlans, apiKey, publicOrigin, now = Date.now
         total: matches.length, pages: Math.ceil(matches.length / 25), filterOptions: options, attribution,
       };
     });
-    register("get_exercise", "Leer la definicion completa de un ejercicio de biblioteca por ID de catalogo (cadena, conserva ceros iniciales). No lee IDs locales de planes ni modifica nada. Incluye instrucciones originales en espanol y atribucion; los medios tienen licencia separada y no se incorporan a planes/PDF. Para anadirlo a un plan crear una copia editable con ID local entero nuevo, prescripciones por semana y aprobacion de actualizacion del destino.", {
+    register("get_exercise", `Leer la definicion completa de un ejercicio de biblioteca por ID de catalogo (cadena, conserva ceros iniciales). No lee IDs locales de planes ni modifica nada. Incluye instrucciones originales en espanol y atribucion. Para anadirlo a un plan crear una copia editable con ID local entero nuevo y prescripciones por semana. ${mediaGuidance}`, {
       id: z.string().min(1).max(100).describe("ID de catalogo devuelto por search_exercises, por ejemplo 0001"),
     }, true, async ({ id }) => {
       const { exercises, attribution } = await loadServerExerciseLibrary();
@@ -320,6 +334,7 @@ export function createMcpRouter({ getPlans, apiKey, publicOrigin, now = Date.now
       fields: interviewFields,
       planSchema: z.toJSONSchema(planSchema, { io: "input" }),
       exerciseRequirements: {
+        media: mediaGuidance,
         strength: { weeklyFields: ["sets", "reps", "load", "rest"], optionalFields: ["intensity", "notes"], notApplicable: ["metric"] },
         cardio: { weeklyFields: ["metric", "intensity"], optionalFields: ["notes"], notApplicable: ["sets", "reps", "load", "rest"] },
         mobility: { weeklyFields: ["metric", "intensity"], optionalFields: ["notes"], notApplicable: ["sets", "reps", "load", "rest"] },

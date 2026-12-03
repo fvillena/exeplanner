@@ -9,6 +9,9 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { createMcpRouter } from "./mcp.js";
 import { prescriptionRevision } from "./revision.js";
+import { createPlansRouter } from "./plans.js";
+import { exerciseGifUrl } from "../src/exercise-library.js";
+import { animationUrlPattern, imageUrlPattern } from "../src/exercise-media.js";
 
 const key = "mcp-test-key-not-a-real-secret-123456789";
 const origin = "https://planner.example.com";
@@ -69,6 +72,8 @@ async function setup(t, options = {}) {
   let clock = Date.now();
   const app = express();
   app.use("/api/mcp", createMcpRouter({ getPlans: () => collection, apiKey: key, publicOrigin: origin, now: () => clock, ...options }));
+  app.use(express.json());
+  app.use(createPlansRouter({ getPlans: () => collection }));
   const server = app.listen(0, "127.0.0.1");
   await once(server, "listening");
   const url = `http://127.0.0.1:${server.address().port}/api/mcp`;
@@ -98,7 +103,14 @@ async function setup(t, options = {}) {
     await client.connect(new StreamableHTTPClientTransport(new URL(url), { requestInit: { headers: { ...headers, "x-api-key": authKey } }, fetch: httpFetch }));
     return client;
   };
-  return { docs, collection, request, connect, advance: (ms) => { clock += ms; } };
+  const rest = async (path, { body, ...init } = {}) => {
+    const response = await fetch(`http://127.0.0.1:${server.address().port}${path}`, {
+      ...init, headers: { "content-type": "application/json", ...init.headers },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+    return { status: response.status, body: await response.json() };
+  };
+  return { docs, collection, request, connect, rest, advance: (ms) => { clock += ms; } };
 }
 
 const call = async (client, name, args) => {
@@ -233,6 +245,9 @@ test("biblioteca MCP busca, pagina y lee definiciones locales sin modificar plan
   assert.equal(first.exercises[0].name, catalog[0].name);
   assert.equal(first.exercises[0].description, catalog[0].description);
   assert.equal(first.exercises[0].gif_path, undefined);
+  assert.deepEqual(first.exercises[0].media, { animationUrl: exerciseGifUrl(catalog[0]) });
+  assert.ok(first.exercises.every((exercise) => !exercise.media || animationUrlPattern.test(exercise.media.animationUrl)));
+  assert.doesNotMatch(JSON.stringify(first.exercises), /gif_path|data:image|https?:/);
   const second = await call(client, "search_exercises", { page: 2 });
   assert.equal(new Set([...first.exercises, ...second.exercises].map((exercise) => exercise.id)).size, 50);
   const filters = { category: "upper legs", equipment: "dumbbell", target: "glutes" };
@@ -266,12 +281,13 @@ test("biblioteca permite copiar una definicion a un plan sin alterar el catalogo
   const exercise = definition.exercise;
   const candidate = plan();
   candidate.sessions[0].exercises.push({ id: 4, name: exercise.name, description: exercise.description,
-    type: exercise.type, plan: [{ week: 1, sets: "3" }, { week: 2, sets: "4" }],
+    type: exercise.type, media: exercise.media, plan: [{ week: 1, sets: "3" }, { week: 2, sets: "4" }],
   });
   const created = await create(client, candidate);
   assert.equal(created.isError, false);
   assert.equal(docs[0].prescribedPlan.sessions[0].exercises[2].id, 4);
   assert.equal(docs[0].prescribedPlan.sessions[0].exercises[2].name, exercise.name);
+  assert.deepEqual(docs[0].prescribedPlan.sessions[0].exercises[2].media, exercise.media);
   assert.deepEqual(await call(client, "get_exercise", { id: "0001" }), definition);
 });
 
@@ -667,4 +683,181 @@ test("rotar clave invalida aprobaciones y base de datos ausente no escribe", asy
   const unavailable = await setup(t, { getPlans: () => null });
   const result = await create(await unavailable.connect());
   assert.equal(result.code, "UNAVAILABLE");
+});
+
+test("HTTP MCP publica media opcional estricta y no vacia en todos los esquemas JSON", async (t) => {
+  const { connect } = await setup(t);
+  const client = await connect();
+  const tools = (await client.listTools()).tools;
+  const requirements = await call(client, "get_plan_requirements", {});
+  const schemas = [requirements.planSchema, ...["create_plan", "review_plan_completeness", "preview_plan_update", "update_plan"]
+    .map((name) => tools.find((tool) => tool.name === name).inputSchema.properties.plan)];
+  for (const schema of schemas) {
+    const exercise = schema.properties.sessions.items.properties.exercises.items;
+    assert.equal(exercise.additionalProperties, false);
+    assert.ok(!exercise.required.includes("media"));
+    const media = exercise.properties.media;
+    assert.equal(media.anyOf.length, 2);
+    assert.deepEqual(media.anyOf.map((branch) => branch.required), [["animationUrl"], ["imageUrl"]]);
+    for (const branch of media.anyOf) {
+      assert.equal(branch.type, "object");
+      assert.equal(branch.additionalProperties, false);
+      for (const [field, pattern] of [["animationUrl", animationUrlPattern], ["imageUrl", imageUrlPattern]]) {
+        assert.equal(branch.properties[field].type, "string");
+        assert.equal(branch.properties[field].maxLength, 512);
+        assert.equal(branch.properties[field].pattern, pattern.source);
+      }
+    }
+    assert.equal(exercise.properties.plan.items.additionalProperties, false);
+    assert.equal(exercise.properties.plan.items.properties.media, undefined);
+  }
+  for (const text of [requirements.exerciseRequirements.media, tools.find((tool) => tool.name === "get_exercise").description,
+    tools.find((tool) => tool.name === "search_exercises").description]) {
+    for (const fragment of ["nunca inferirla del ID", "raiz del origen publico", "conservar imageUrl", "expectedRevision", "licencia separada", "prescripcion completa"]) {
+      assert.ok(text.includes(fragment), fragment);
+    }
+  }
+});
+
+test("HTTP MCP rechaza medios invalidos en crear/revisar/preview/update sin escribir y sigue operativo", async (t) => {
+  const { connect, docs } = await setup(t, { requestLimit: 1000 });
+  const client = await connect();
+  const created = await create(client);
+  const approval = await preview(client, created.prescriberUrl, plan());
+  const animationUrl = "/exercise-media/videos/missing_123.gif";
+  const imageUrl = "/exercise-media/images/missing_123.webp";
+  const invalid = [null, {}, [], "", { animationUrl: "" }, { imageUrl: "" }, { animationUrl: 1 }, { imageUrl: null },
+    { animationUrl, gif_path: "videos/a.gif" }, { imageUrl, extra: true }, { gifUrl: animationUrl }];
+  for (const value of ["https://evil.example/a.gif", "//evil.example/a.gif", "/exercise-media/videos/../a.gif",
+    "/exercise-media/videos/%61.gif", `${animationUrl}?x`, `${animationUrl}#x`, "data:image/gif;base64,AAAA",
+    "/exercise-media/videos/a.mp4", "/exercise-media/videos/a.webm", "/exercise-media/videos/a.png",
+    `/exercise-media/videos/${"a".repeat(490)}.gif`]) invalid.push({ animationUrl: value });
+  for (const value of [animationUrl, "/exercise-media/images/a.svg", "/exercise-media/images/a.gif",
+    "/exercise-media/images/../a.png", "/exercise-media/images/%61.png", "https://evil.example/a.png", "//evil.example/a.png",
+    `${imageUrl}?x`, `${imageUrl}#x`, "data:image/png;base64,AAAA", `/exercise-media/images/${"a".repeat(490)}.png`]) invalid.push({ imageUrl: value });
+  const before = structuredClone(docs);
+  const candidates = invalid.map((media) => {
+    const value = plan(); value.sessions[0].exercises[0].media = media; return value;
+  });
+  const weekly = plan(); weekly.sessions[0].exercises[0].plan[0].media = { animationUrl };
+  candidates.push(weekly);
+  for (const value of candidates) for (const name of ["create_plan", "review_plan_completeness", "preview_plan_update", "update_plan"]) {
+    const result = await call(client, name, { plan: value, ...(name === "preview_plan_update" ? {
+      prescriber: created.prescriberUrl, expectedRevision: approval.revision,
+    } : name === "update_plan" ? { prescriber: created.prescriberUrl, approvalToken: approval.approvalToken } : {}) });
+    assert.equal(result.code, "INVALID_INPUT", `${name}: ${JSON.stringify(value)}`);
+    assert.equal(result.approvalToken, undefined);
+    assert.deepEqual(docs, before);
+  }
+  for (const media of [{ animationUrl }, ...["png", "jpg", "jpeg", "webp"].map((ext) => ({ imageUrl: `/exercise-media/images/missing.${ext}` })), { animationUrl, imageUrl }]) {
+    const value = plan(); value.sessions[0].exercises[0].media = media;
+    const saved = await create(client, value);
+    assert.equal(saved.isError, false);
+    const read = await call(client, "get_plan", { prescriber: saved.studentUrl });
+    assert.deepEqual(read.prescribedPlan.sessions[0].exercises[0].media, media);
+    assert.equal(read.prescriberUrl, undefined);
+  }
+  assert.equal(Object.hasOwn(docs[0].prescribedPlan.sessions[0].exercises[0], "media"), false);
+});
+
+test("roundtrip REST y HTTP MCP conserva ambos medios, dosis, permisos y registros", async (t) => {
+  const { connect, docs, rest } = await setup(t);
+  const client = await connect();
+  const media = { animationUrl: "/exercise-media/videos/not-installed.gif", imageUrl: "/exercise-media/images/not-installed.jpeg" };
+  const value = plan(); value.sessions[0].exercises[0].media = media;
+  const created = await rest("/api/plans", { method: "POST", body: value });
+  assert.equal(created.status, 201);
+  const prescriber = `${origin}/p/${created.body.prescriberToken}`;
+  docs[0].execution = { "1:1:2": { sets: "7", studentComment: "Hecho" } };
+  docs[0].sessionDates = { "1:1": "2026-12-02" };
+  const records = structuredClone({ execution: docs[0].execution, sessionDates: docs[0].sessionDates });
+  const student = await call(client, "get_plan", { prescriber: `${origin}/s/${created.body.studentToken}` });
+  assert.deepEqual(student.prescribedPlan.sessions[0].exercises[0].media, media);
+  assert.equal(student.prescriberUrl, undefined);
+  assert.equal((await preview(client, `${origin}/s/${created.body.studentToken}`, student.prescribedPlan)).code, "INVALID_LINK");
+  const read = await call(client, "get_plan", { prescriber });
+  read.prescribedPlan.sessions[0].exercises[0].plan[0].sets = "6";
+  const approval = await preview(client, prescriber, read.prescribedPlan, read.revision);
+  assert.equal(approval.isError, false);
+  assert.equal(approval.impact.requiresDataLossConfirmation, false);
+  assert.equal((await call(client, "update_plan", { prescriber, plan: read.prescribedPlan, approvalToken: approval.approvalToken })).isError, false);
+  const restRead = await rest(`/api/prescriber/plans/${created.body.prescriberToken}`);
+  assert.deepEqual(restRead.body.prescribedPlan, docs[0].prescribedPlan);
+  assert.deepEqual(restRead.body.prescribedPlan.sessions[0].exercises[0].media, media);
+  assert.equal(restRead.body.prescribedPlan.sessions[0].exercises[0].plan[0].sets, "6");
+  assert.deepEqual(docs[0].execution, records.execution);
+  assert.deepEqual(docs[0].sessionDates, records.sessionDates);
+
+  const mcpCreated = await create(client, value);
+  const token = new URL(mcpCreated.prescriberUrl).pathname.slice(3);
+  const mcpRead = await rest(`/api/prescriber/plans/${token}`);
+  const candidate = mcpRead.body.prescribedPlan;
+  candidate.sessions[0].exercises[0].plan[1].reps = "12";
+  const saved = await rest(`/api/plans/${mcpCreated.id}/prescription`, { method: "PUT", body: candidate,
+    headers: { authorization: `Bearer ${token}`, "If-Match": mcpRead.body.prescriptionRevision } });
+  assert.equal(saved.status, 200);
+  const final = await call(client, "get_plan", { prescriber: mcpCreated.prescriberUrl });
+  assert.deepEqual(final.prescribedPlan, candidate);
+  assert.deepEqual(final.prescribedPlan.sessions[0].exercises[0].media, media);
+  assert.equal(Object.hasOwn(final.prescribedPlan.sessions[0].exercises[1], "media"), false);
+});
+
+test("biblioteca asigna y quita solo animacion con firmas ligadas al medio y conflictos REST/MCP", async (t) => {
+  const { connect, docs, rest, collection } = await setup(t);
+  const client = await connect();
+  const value = plan();
+  value.sessions[0].exercises[0].media = { imageUrl: "/exercise-media/images/custom.png" };
+  const created = await create(client, value);
+  docs[0].execution = { "1:1:2": { reps: "8" } };
+  docs[0].sessionDates = { "1:1": "2026-12-02" };
+  const read = await call(client, "get_plan", { prescriber: created.prescriberUrl });
+  const before = structuredClone(docs[0]);
+  const search = await call(client, "search_exercises", {});
+  const definition = await call(client, "get_exercise", { id: search.exercises[0].id });
+  assert.deepEqual(definition.exercise.media, search.exercises[0].media);
+  const candidate = structuredClone(read.prescribedPlan);
+  candidate.sessions[0].exercises[0].media.animationUrl = definition.exercise.media.animationUrl;
+  const approval = await preview(client, created.prescriberUrl, candidate, read.revision);
+  assert.equal(approval.isError, false);
+  assert.equal(approval.impact.requiresDataLossConfirmation, false);
+  assert.deepEqual(approval.impact.sessionChanges[0].changedExerciseIds, [2]);
+  assert.deepEqual(docs[0], before);
+  for (const mutate of [
+    (exercise) => { exercise.media.animationUrl = "/exercise-media/videos/other.gif"; },
+    (exercise) => { delete exercise.media.animationUrl; },
+    (exercise) => { delete exercise.media.imageUrl; },
+    (exercise) => { delete exercise.media; },
+  ]) {
+    const tampered = structuredClone(candidate); mutate(tampered.sessions[0].exercises[0]);
+    assert.equal((await call(client, "update_plan", { prescriber: created.prescriberUrl, plan: tampered, approvalToken: approval.approvalToken })).code, "INVALID_APPROVAL");
+    assert.deepEqual(docs[0], before);
+  }
+  assert.equal((await call(client, "update_plan", { prescriber: created.prescriberUrl, plan: candidate, approvalToken: approval.approvalToken })).isError, false);
+  const { media, ...unchanged } = docs[0].prescribedPlan.sessions[0].exercises[0];
+  const { media: oldMedia, ...oldExercise } = before.prescribedPlan.sessions[0].exercises[0];
+  assert.deepEqual(unchanged, oldExercise);
+  assert.equal(media.imageUrl, oldMedia.imageUrl);
+  const current = await call(client, "get_plan", { prescriber: created.prescriberUrl });
+  const pending = await preview(client, created.prescriberUrl, current.prescribedPlan, current.revision);
+  const token = new URL(created.prescriberUrl).pathname.slice(3);
+  const restRead = await rest(`/api/prescriber/plans/${token}`);
+  const imageOnly = restRead.body.prescribedPlan;
+  delete imageOnly.sessions[0].exercises[0].media.animationUrl;
+  const saved = await rest(`/api/plans/${created.id}/prescription`, { method: "PUT", body: imageOnly,
+    headers: { authorization: `Bearer ${token}`, "If-Match": restRead.body.prescriptionRevision } });
+  assert.equal(saved.status, 200);
+  const afterRest = structuredClone(docs[0]);
+  const stale = await preview(client, created.prescriberUrl, current.prescribedPlan, current.revision);
+  assert.equal(stale.code, "CONFLICT");
+  assert.equal(stale.approvalToken, undefined);
+  assert.equal((await call(client, "update_plan", { prescriber: created.prescriberUrl, plan: current.prescribedPlan, approvalToken: pending.approvalToken })).code, "CONFLICT");
+  assert.deepEqual(docs[0], afterRest);
+  assert.deepEqual(docs[0].prescribedPlan.sessions[0].exercises[0].media, oldMedia);
+  assert.deepEqual(docs[0].execution, before.execution);
+  assert.deepEqual(docs[0].sessionDates, before.sessionDates);
+  const fresh = await call(client, "get_plan", { prescriber: created.prescriberUrl });
+  const next = await preview(client, created.prescriberUrl, fresh.prescribedPlan, fresh.revision);
+  collection.beforeUpdate = () => { docs[0].prescribedPlan.sessions[0].exercises[0].media.imageUrl = "/exercise-media/images/concurrent.png"; };
+  assert.equal((await call(client, "update_plan", { prescriber: created.prescriberUrl, plan: fresh.prescribedPlan, approvalToken: next.approvalToken })).code, "CONFLICT");
+  assert.equal(docs[0].prescribedPlan.sessions[0].exercises[0].media.imageUrl, "/exercise-media/images/concurrent.png");
 });

@@ -2,6 +2,7 @@ import React, { useEffect, useEffectEvent, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { jsPDF } from "jspdf";
 import QRCode from "qrcode";
+import { isValidAnimationUrl, isValidExerciseMedia } from "./exercise-media.js";
 import {
   publishPlan,
   updatePrescription,
@@ -32,6 +33,8 @@ import {
   Flame,
   GripVertical,
   Menu,
+  Play,
+  Pencil,
   Plus,
   Search,
   Settings2,
@@ -175,6 +178,7 @@ const toSchemaPlan = (value) => {
       id: exercise.id,
       name: exercise.name,
       description: exercise.description || "",
+      ...(exercise.media ? { media: { ...exercise.media } } : {}),
       type: exercise.type || "strength",
       order: exerciseIndex + 1,
       plan: value.weeks.map((week) => {
@@ -331,6 +335,7 @@ function PlanAccessView({ token }) {
 }
 
 function StudentSummaryView({ plan, initialExecution, initialSessionDates, sharedAt, token }) {
+  const [demonstration, setDemonstration] = useState(null);
   const [execution, setExecution] = useState(initialExecution);
   const [sessionDates, setSessionDates] = useState(initialSessionDates);
   const [saving, setSaving] = useState("");
@@ -410,7 +415,7 @@ function StudentSummaryView({ plan, initialExecution, initialSessionDates, share
           {(selectedSessionId !== "all" || selectedWeekNumber !== "all") && <button className="summary-filter-reset" onClick={() => { setSelectedSessionId("all"); setSelectedWeekNumber("all"); }}>Mostrar todo</button>}
         </section>
       <section className={`comparison-section ${selectedWeekNumber !== "all" ? "single-week-summary" : ""}`}><div className="comparison-heading"><div><h2>Resumen por semanas</h2><p>Compara la progresión de cada ejercicio a lo largo del plan.</p></div></div>
-      {sessions.filter((session) => selectedSessionId === "all" || String(session.id) === selectedSessionId).map((session, sessionIndex) => <section className="comparison-card shared-summary-card" key={session.id}><div className="comparison-title"><span className="comparison-day-number">{String(sessions.indexOf(session) + 1).padStart(2, "0")}</span><h3>{session.name || `Sesión ${sessions.indexOf(session) + 1}`}</h3></div><div className="comparison-table-wrap"><table className="comparison-table"><thead><tr><th>Ejercicio</th>{plan.weeks.filter((week) => selectedWeekNumber === "all" || String(week.number) === selectedWeekNumber).map((week) => { const dateKey = `${week.number}:${session.id}`; const isEditingDate = editingSessionDate === dateKey; return <th key={week.id}>Semana {String(week.number).padStart(2, "0")}<div className="student-session-date">{isEditingDate ? <div className="session-date-editor"><input lang="es-CL" aria-label="Fecha de sesión" type="date" value={sessionDateDraft} onChange={(event) => setSessionDateDraft(event.target.value)} /><button type="button" onClick={() => saveSessionDate(week.number, session.id, sessionDateDraft)}>Guardar</button><button type="button" onClick={() => setEditingSessionDate("")}>Cancelar</button></div> : <button type="button" className="session-date-display" onClick={() => { setEditingSessionDate(dateKey); setSessionDateDraft(sessionDates[dateKey] || ""); }}>{formatChileDate(sessionDates[dateKey])}</button>}</div></th>; })}</tr></thead><tbody>{session.exercises.map((baseExercise) => <tr key={baseExercise.id}><th><span>{baseExercise.name}</span><StudentExerciseDescription description={baseExercise.description} /></th>{plan.weeks.filter((week) => selectedWeekNumber === "all" || String(week.number) === selectedWeekNumber).map((week) => {
+      {sessions.filter((session) => selectedSessionId === "all" || String(session.id) === selectedSessionId).map((session, sessionIndex) => <section className="comparison-card shared-summary-card" key={session.id}><div className="comparison-title"><span className="comparison-day-number">{String(sessions.indexOf(session) + 1).padStart(2, "0")}</span><h3>{session.name || `Sesión ${sessions.indexOf(session) + 1}`}</h3></div><div className="comparison-table-wrap"><table className="comparison-table"><thead><tr><th>Ejercicio</th>{plan.weeks.filter((week) => selectedWeekNumber === "all" || String(week.number) === selectedWeekNumber).map((week) => { const dateKey = `${week.number}:${session.id}`; const isEditingDate = editingSessionDate === dateKey; return <th key={week.id}>Semana {String(week.number).padStart(2, "0")}<div className="student-session-date">{isEditingDate ? <div className="session-date-editor"><input lang="es-CL" aria-label="Fecha de sesión" type="date" value={sessionDateDraft} onChange={(event) => setSessionDateDraft(event.target.value)} /><button type="button" onClick={() => saveSessionDate(week.number, session.id, sessionDateDraft)}>Guardar</button><button type="button" onClick={() => setEditingSessionDate("")}>Cancelar</button></div> : <button type="button" className="session-date-display" onClick={() => { setEditingSessionDate(dateKey); setSessionDateDraft(sessionDates[dateKey] || ""); }}>{formatChileDate(sessionDates[dateKey])}</button>}</div></th>; })}</tr></thead><tbody>{session.exercises.map((baseExercise) => <tr key={baseExercise.id}><th><span>{baseExercise.name}</span><StudentExerciseDescription description={baseExercise.description} />{isValidAnimationUrl(baseExercise.media?.animationUrl) && <button type="button" className="demonstration-trigger" onClick={() => setDemonstration({ url: baseExercise.media.animationUrl, name: baseExercise.name })}>Ver demostración</button>}</th>{plan.weeks.filter((week) => selectedWeekNumber === "all" || String(week.number) === selectedWeekNumber).map((week) => {
         const exercise = week.days?.[sessionIndex]?.exercises?.find((item) => item.id === baseExercise.id) || baseExercise;
         const key = `${week.number}:${session.id}:${exercise.id}`;
         const actual = execution[key];
@@ -461,6 +466,7 @@ function StudentSummaryView({ plan, initialExecution, initialSessionDates, share
       </section>
       </div>
     </main>
+    {demonstration && <ExerciseDemonstration key={demonstration.url} {...demonstration} onClose={() => setDemonstration(null)} />}
   </div>;
 }
 
@@ -747,20 +753,41 @@ function LibraryView() {
   </div>;
 }
 
-function ExerciseAnimation({ record }) {
+function ExerciseAnimation({ record, url = exerciseGifUrl(record || {}), name = record?.name || "ejercicio", loading = "lazy" }) {
   const [failed, setFailed] = useState(false);
-  const url = exerciseGifUrl(record);
-  if (!url) return null;
+  useEffect(() => setFailed(false), [url]);
+  if (!isValidAnimationUrl(url)) return null;
   return <div className="library-animation">
     <figure>
       {failed ? <div role="status"><p>No se pudo cargar la animación.</p><button type="button" onClick={() => setFailed(false)}>Reintentar animación</button></div>
-        : <img src={url} alt={`Demostración de ${record.name}`} width="180" height="180" loading="lazy" decoding="async" referrerPolicy="no-referrer" onError={() => setFailed(true)} />}
+        : <img src={url} alt={`Demostración de ${name}`} width="180" height="180" loading={loading} decoding="async" referrerPolicy="no-referrer" onError={() => setFailed(true)} />}
       <figcaption>© Gym visual — <a href="https://gymvisual.com/" target="_blank" rel="noreferrer">https://gymvisual.com/</a></figcaption>
     </figure>
   </div>;
 }
 
-function ExerciseLibrary({ sessionName, onAdd, onClose, modal = false }) {
+function ExerciseDemonstration({ url, name, onClose }) {
+  const dialogRef = useRef(null);
+  const closeRef = useRef(null);
+  useEffect(() => {
+    const previousFocus = document.activeElement;
+    const dialog = dialogRef.current;
+    if (dialog && !dialog.open) dialog.showModal();
+    closeRef.current?.focus();
+    return () => {
+      if (dialog?.open) dialog.close();
+      if (previousFocus?.isConnected) previousFocus.focus?.();
+    };
+  }, []);
+  return <dialog ref={dialogRef} className="exercise-demonstration" aria-labelledby="exercise-demonstration-title"
+    onCancel={(event) => { event.preventDefault(); onClose(); }}>
+    <header><h2 id="exercise-demonstration-title">Demostración de {name}</h2><button ref={closeRef} className="demonstration-close" type="button" title="Cerrar demostración" aria-label="Cerrar demostración" onClick={onClose}><X size={18} aria-hidden="true" /><span className="media-action-label">Cerrar demostración</span></button></header>
+    <ExerciseAnimation url={url} name={name} loading="eager" />
+    <p className="library-attribution"><a href={libraryLicenseUrl} target="_blank" rel="noreferrer">Licencia y condiciones de los medios</a>. Los medios requieren licencia propia y no están cubiertos por MIT.</p>
+  </dialog>;
+}
+
+function ExerciseLibrary({ sessionName, onAdd, onSelectAnimation, onClose, modal = false }) {
   const [records, setRecords] = useState(null);
   const [error, setError] = useState("");
   const [attempt, setAttempt] = useState(0);
@@ -797,11 +824,11 @@ function ExerciseLibrary({ sessionName, onAdd, onClose, modal = false }) {
   const pageCount = Math.max(1, Math.ceil(filtered.length / 30));
   const options = (field) => [...new Set((records || []).map((record) => record[field]))]
     .sort((a, b) => libraryLabel(a).localeCompare(libraryLabel(b), "es"));
-  const Heading = onAdd ? "h2" : "h1";
+  const Heading = onAdd || onSelectAnimation ? "h2" : "h1";
   const content = <>
     <header ref={headingRef} className="library-heading">
       <div><span className="field-kicker">CATÁLOGO DE EJERCICIOS</span><Heading id="exercise-library-title">Biblioteca de ejercicios</Heading>
-        {onAdd ? <p>Se añadirá a <strong>{sessionName}</strong> en todas las semanas. Podrás editarlo después.</p>
+        {onSelectAnimation ? <p>Solo se asignará la animación. No cambiará el ejercicio ni sus prescripciones.</p> : onAdd ? <p>Se añadirá a <strong>{sessionName}</strong> en todas las semanas. Podrás editarlo después.</p>
           : <p>Explora ejercicios por zona corporal, equipamiento o músculo. Consulta sus instrucciones y animaciones sin crear una planificación.</p>}</div>
       {onClose && <button type="button" className="library-close" onClick={onClose}>Cerrar biblioteca</button>}
     </header>
@@ -828,6 +855,7 @@ function ExerciseLibrary({ sessionName, onAdd, onClose, modal = false }) {
         <details><summary>Ver instrucciones</summary><p>{record.description || "Sin instrucciones disponibles."}</p></details>
         <ExerciseAnimation record={record} />
         {onAdd && <button type="button" onClick={() => onAdd(record)}>Añadir a la sesión</button>}
+        {onSelectAnimation && <button type="button" disabled={!isValidAnimationUrl(exerciseGifUrl(record))} onClick={() => onSelectAnimation(record)}>Usar como demostración</button>}
       </article>)}
     </div>
     {records && pageCount > 1 && <nav className="library-pagination" aria-label="Páginas de ejercicios">
@@ -879,6 +907,8 @@ function App({ initialPlan: providedPlan = null, serverPlan = null, initialRevis
   const failedSaveRef = useRef("");
   const saveEpochRef = useRef(0);
   const conflictRef = useRef(false);
+  const [animationTarget, setAnimationTarget] = useState(null);
+  const [demonstration, setDemonstration] = useState(null);
   const studentUrl = providedStudentUrl || (shareCredentials ? `${window.location.origin}/s/${encodeURIComponent(shareCredentials.studentToken)}` : "");
   const prescriberUrl = providedPrescriberUrl || (shareCredentials ? `${window.location.origin}/p/${encodeURIComponent(shareCredentials.prescriberToken)}` : "");
   const hasUnsavedPrescriptionChanges = savedServerPlan
@@ -1234,6 +1264,8 @@ function App({ initialPlan: providedPlan = null, serverPlan = null, initialRevis
     syncNextEntityId(plan);
     const exercise = makeExercise(definition?.name, definition?.category === "cardio" ? "cardio" : "strength");
     if (definition) exercise.description = definition.description || "";
+    const animationUrl = definition && exerciseGifUrl(definition);
+    if (isValidAnimationUrl(animationUrl)) exercise.media = { animationUrl };
     setPlan((p) => ({
       ...p,
       weeks: p.weeks.map((item) => ({
@@ -1250,6 +1282,27 @@ function App({ initialPlan: providedPlan = null, serverPlan = null, initialRevis
     setActiveExercise(week.days[targetIndex]?.exercises.length || 0);
     setLibrarySessionId(null);
     setTab("plan");
+  };
+  const changeExerciseAnimation = (target, animationUrl) => {
+    if (animationUrl !== undefined && !isValidAnimationUrl(animationUrl)) return;
+    setPlan((current) => {
+      const existing = current.weeks[0]?.days.find((session) => session.id === target.sessionId)
+        ?.exercises.find((exercise) => exercise.id === target.exerciseId);
+      if (!existing || existing.media?.animationUrl === animationUrl) return current;
+      return { ...current, weeks: current.weeks.map((item) => ({ ...item,
+        days: item.days.map((session) => session.id !== target.sessionId ? session : { ...session,
+          exercises: session.exercises.map((exercise) => {
+            if (exercise.id !== target.exerciseId) return exercise;
+            const { media, ...rest } = exercise;
+            const nextMedia = { ...media };
+            if (animationUrl === undefined) delete nextMedia.animationUrl;
+            else nextMedia.animationUrl = animationUrl;
+            return { ...rest, ...(Object.keys(nextMedia).length ? { media: nextMedia } : {}) };
+          }),
+        }),
+      })) };
+    });
+    setAnimationTarget(null);
   };
   const removeExerciseFromSession = () => {
     if (!selectedExercise || (day?.exercises.length || 0) <= 1) return;
@@ -2012,7 +2065,9 @@ function App({ initialPlan: providedPlan = null, serverPlan = null, initialRevis
             (session) =>
               !Number.isInteger(session.id) ||
               !Array.isArray(session.exercises) ||
-              session.exercises.some((exercise) => !Number.isInteger(exercise.id)),
+              session.exercises.some((exercise) => !Number.isInteger(exercise.id) ||
+                (Object.hasOwn(exercise, "media") && !isValidExerciseMedia(exercise.media)) ||
+                exercise.plan?.some((prescription) => Object.hasOwn(prescription, "media"))),
           )
         )
           throw new Error();
@@ -2610,6 +2665,14 @@ function App({ initialPlan: providedPlan = null, serverPlan = null, initialRevis
                             </select>
                           </label>
                         </div>
+                        {!pdfOnly && <div className="exercise-media-controls" role="group" aria-label="Demostración del ejercicio">
+                          <span className="field-kicker">DEMOSTRACIÓN</span>
+                          <div>
+                            {isValidAnimationUrl(selectedExercise.media?.animationUrl) && <button type="button" title="Ver demostración" aria-label="Ver demostración" onClick={() => setDemonstration({ url: selectedExercise.media.animationUrl, name: selectedExercise.name })}><Play size={14} aria-hidden="true" /><span className="media-action-label">Ver demostración</span></button>}
+                            <button type="button" title={selectedExercise.media?.animationUrl ? "Cambiar animación" : "Elegir de la biblioteca"} aria-label={selectedExercise.media?.animationUrl ? "Cambiar animación" : "Elegir de la biblioteca"} onClick={() => setAnimationTarget({ sessionId: day.id, exerciseId: selectedExercise.id })}>{selectedExercise.media?.animationUrl ? <Pencil size={14} aria-hidden="true" /> : <Plus size={14} aria-hidden="true" />}<span className="media-action-label">{selectedExercise.media?.animationUrl ? "Cambiar" : "Elegir de la biblioteca"}</span></button>
+                            {Object.hasOwn(selectedExercise.media || {}, "animationUrl") && <button type="button" title="Quitar animación" aria-label="Quitar animación" onClick={() => changeExerciseAnimation({ sessionId: day.id, exerciseId: selectedExercise.id }, undefined)}><X size={14} aria-hidden="true" /><span className="media-action-label">Quitar animación</span></button>}
+                          </div>
+                        </div>}
                         <div className="prescription-table">
                           <div className="prescription-table-header">
                             <span>SEMANA</span>
@@ -3039,6 +3102,9 @@ function App({ initialPlan: providedPlan = null, serverPlan = null, initialRevis
       {!pdfOnly && librarySessionId !== null && <ExerciseLibrary modal
         sessionName={week?.days.find((item) => item.id === librarySessionId)?.name || "la sesión seleccionada"}
         onClose={() => setLibrarySessionId(null)} onAdd={(record) => addExerciseToSession(record, librarySessionId)} />}
+      {!pdfOnly && animationTarget && <ExerciseLibrary modal onClose={() => setAnimationTarget(null)}
+        onSelectAnimation={(record) => changeExerciseAnimation(animationTarget, exerciseGifUrl(record))} />}
+      {!pdfOnly && demonstration && <ExerciseDemonstration key={demonstration.url} {...demonstration} onClose={() => setDemonstration(null)} />}
     </div>
   );
 }

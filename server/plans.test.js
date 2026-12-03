@@ -171,3 +171,75 @@ test("CAS REST no sobrescribe fechas concurrentes y un guardado identico conserv
   assert.equal(saved.body.prescriptionRevision, created.body.prescriptionRevision);
   assert.deepEqual(docs[0].sessionDates, { "1:1": "2026-12-02" });
 });
+
+test("REST valida media estricta en POST/PUT sin escrituras parciales y permite rutas inexistentes", async (t) => {
+  const { docs, request, put, collection } = await setup(t);
+  const animationUrl = "/exercise-media/videos/not-installed_123.gif";
+  const imageUrl = "/exercise-media/images/not-installed_123.webp";
+  const invalid = [null, {}, [], "", { unknown: animationUrl }, { animationUrl, unknown: true },
+    { animationUrl: null }, { imageUrl: 1 }, { animationUrl: "" }, { imageUrl: "" }];
+  for (const value of ["https://example.com/a.gif", "//example.com/a.gif", "/exercise-media/videos/../a.gif",
+    "/exercise-media/videos/%61.gif", `${animationUrl}?a=1`, `${animationUrl}#a`, "data:image/gif;base64,AAAA",
+    "/exercise-media/videos/a.mp4", "/exercise-media/videos/a.webm", "/exercise-media/videos/a.png",
+    `/exercise-media/videos/${"a".repeat(490)}.gif`]) invalid.push({ animationUrl: value });
+  for (const value of [animationUrl, "/exercise-media/images/a.svg", "/exercise-media/images/a.gif",
+    "/exercise-media/images/../a.png", "https://example.com/a.png", "//example.com/a.png", "/exercise-media/images/%61.png",
+    `${imageUrl}?x`, `${imageUrl}#x`, "data:image/png;base64,AAAA", `/exercise-media/images/${"a".repeat(490)}.jpg`]) invalid.push({ imageUrl: value });
+  const before = structuredClone(docs);
+  for (const media of invalid) {
+    const candidate = plan(); candidate.sessions[0].exercises[0].media = media;
+    assert.equal((await request("/api/plans", { method: "POST", body: candidate })).status, 400, JSON.stringify(media));
+    assert.equal((await put(candidate)).status, 400, JSON.stringify(media));
+    assert.deepEqual(docs, before);
+  }
+  const weekly = plan(); weekly.sessions[0].exercises[0].plan[0].media = { animationUrl };
+  assert.equal((await put(weekly)).status, 400);
+  assert.equal(collection.writes, 0);
+  for (const media of [{ animationUrl }, ...["png", "jpg", "jpeg", "webp"].map((ext) => ({ imageUrl: `/exercise-media/images/a.${ext}` })), { animationUrl, imageUrl }]) {
+    const candidate = plan(); candidate.sessions[0].exercises[0].media = media;
+    const saved = await request("/api/plans", { method: "POST", body: candidate });
+    assert.equal(saved.status, 201);
+    const read = await request(`/api/student/plans/${saved.body.studentToken}`);
+    assert.deepEqual(read.body.prescribedPlan, candidate);
+  }
+});
+
+test("REST convierte weeks preservando medios estructurales sin copiarlos a dosis", async (t) => {
+  const { request, docs } = await setup(t);
+  const media = { animationUrl: "/exercise-media/videos/a.gif", imageUrl: "/exercise-media/images/a.png" };
+  const candidate = { version: 2, weeks: [1, 2].map((number) => ({ number, days: [{ id: 5, name: "Dia", exercises: [
+    { id: 8, name: "Remo", media, sets: String(number + 2) },
+    { id: 9, name: "Manual", reps: "10" },
+  ] }] })) };
+  const saved = await request("/api/plans", { method: "POST", body: candidate });
+  assert.equal(saved.status, 201);
+  const exercises = docs[1].prescribedPlan.sessions[0].exercises;
+  assert.deepEqual(exercises[0].media, media);
+  assert.equal(Object.hasOwn(exercises[1], "media"), false);
+  assert.deepEqual(exercises[0].plan.map((dose) => dose.sets), ["3", "4"]);
+  for (const exercise of exercises) assert.ok(exercise.plan.every((dose) => !Object.hasOwn(dose, "media")));
+  candidate.weeks[1].days[0].exercises[0].media = {};
+  const before = structuredClone(docs);
+  assert.equal((await request("/api/plans", { method: "POST", body: candidate })).status, 400);
+  assert.deepEqual(docs, before);
+});
+
+test("cambiar solo medios invalida revision REST y preserva ejecuciones y fechas", async (t) => {
+  const { docs, put, created, request } = await setup(t);
+  docs[0].execution = { "1:1:2": { sets: "8" } };
+  docs[0].sessionDates = { "1:1": "2026-12-02" };
+  const before = structuredClone(docs[0]);
+  const candidate = plan();
+  candidate.sessions[0].exercises[0].media = { animationUrl: "/exercise-media/videos/a.gif", imageUrl: "/exercise-media/images/a.jpg" };
+  const saved = await put(candidate);
+  assert.equal(saved.status, 200);
+  assert.notEqual(saved.body.prescriptionRevision, created.body.prescriptionRevision);
+  assert.equal((await put(plan())).status, 409);
+  delete candidate.sessions[0].exercises[0].media.animationUrl;
+  const imageOnly = await put(candidate, saved.body.prescriptionRevision);
+  assert.equal(imageOnly.status, 200);
+  assert.notEqual(imageOnly.body.prescriptionRevision, saved.body.prescriptionRevision);
+  assert.deepEqual((await request(`/api/student/plans/${created.body.studentToken}`)).body.prescribedPlan, candidate);
+  assert.deepEqual(docs[0].execution, before.execution);
+  assert.deepEqual(docs[0].sessionDates, before.sessionDates);
+});

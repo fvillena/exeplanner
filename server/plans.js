@@ -1,12 +1,16 @@
 import crypto from "node:crypto";
 import express from "express";
 import { prescriptionRevision } from "./revision.js";
+import { isValidExerciseMedia } from "../src/exercise-media.js";
 
 const token = () => crypto.randomBytes(9).toString("base64url").slice(0, 12);
 const cleanPlan = (plan) => {
   // The API receives the public schema, but accept the editor's normalized
   // shape as well so a stale client cannot invalidate an otherwise valid plan.
   if (plan?.version === 2 && Array.isArray(plan.weeks) && !Array.isArray(plan.sessions)) {
+    for (const week of plan.weeks) for (const day of week.days || []) for (const exercise of day.exercises || []) {
+      if (Object.hasOwn(exercise, "media") && !isValidExerciseMedia(exercise.media)) throw new Error("Medios de ejercicio invalidos");
+    }
     const firstWeek = plan.weeks[0];
     plan = {
       version: 2,
@@ -23,11 +27,12 @@ const cleanPlan = (plan) => {
           name: exercise.name || "Nuevo ejercicio",
           description: exercise.description || "",
           type: exercise.type || "strength",
+          ...(Object.hasOwn(exercise, "media") ? { media: exercise.media } : {}),
           order: exerciseIndex + 1,
-          plan: plan.weeks.map((week) => ({
-            week: week.number,
-            ...(week.days?.find((item) => item.id === day.id)?.exercises?.find((item) => item.id === exercise.id) || {}),
-          })),
+          plan: plan.weeks.map((week) => {
+            const { media, ...dose } = week.days?.find((item) => item.id === day.id)?.exercises?.find((item) => item.id === exercise.id) || {};
+            return { week: week.number, ...dose };
+          }),
         })),
       })),
     };
@@ -38,6 +43,8 @@ const cleanPlan = (plan) => {
     if (!Number.isInteger(session.id) || !Array.isArray(session.exercises)) throw new Error("Sesión inválida");
     for (const exercise of session.exercises) {
       if (!Number.isInteger(exercise.id) || !exercise.name || !Array.isArray(exercise.plan)) throw new Error("Ejercicio inválido");
+      if (Object.hasOwn(exercise, "media") && !isValidExerciseMedia(exercise.media)) throw new Error("Medios de ejercicio invalidos");
+      if (exercise.plan.some((dose) => dose && Object.hasOwn(dose, "media"))) throw new Error("Los medios no pertenecen a la dosis semanal");
     }
   }
   return structuredClone(plan);
