@@ -1459,7 +1459,11 @@ test("student demonstrations open only on demand, do not load the catalog and pr
   const row = (id) => app.find((node) => node.type === "tr" && node.props.key === id);
   assert.equal(app.find((node) => node.type === app.componentType("ExerciseDemonstration")), undefined);
   assert.equal(app.find((node) => node.type === "img"), undefined);
-  for (const id of [12, 13]) assert.equal(app.find((node) => node.type === "button" && node.props.children.includes("Ver demostración"), row(id)), undefined);
+  for (const id of [12, 13]) assert.equal(app.find((node) => node.type === "button" && node.props["aria-label"] === "Ver demostración", row(id)), undefined);
+  const playButton = textButton(app, "Ver demostración");
+  assert.equal(playButton.props.title, "Ver demostración");
+  assert.equal(playButton.props.children.includes("Ver demostración"), false);
+  assert.equal(playButton.props.children[0].props["aria-hidden"], "true");
   const description = app.find((node) => node.type === app.componentType("StudentExerciseDescription"), row(11));
   assert.equal(description.props.description, plan.weeks[0].days[0].exercises[0].description);
   pressText(app, "Ver demostración");

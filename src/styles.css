@@ -863,14 +863,13 @@ nav button:hover,
     min-height: 44px; padding: 9px 12px; border: 1px solid var(--line); border-radius: 6px;
     background: var(--light-green); color: var(--green); cursor: pointer; font: inherit;
 }
-.exercise-media-controls button { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; padding: 0; border: 1px solid var(--line); border-radius: 5px; background: #fff; color: var(--green); cursor: pointer; }
-.exercise-media-controls button:hover { background: var(--light-green); }
+.exercise-media-controls button, .demonstration-trigger { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; padding: 0; border: 1px solid var(--line); border-radius: 5px; background: #fff; color: var(--green); cursor: pointer; }
+.exercise-media-controls button:hover, .demonstration-trigger:hover { background: var(--light-green); }
 .media-action-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-.demonstration-trigger { min-height: 28px; padding: 4px 0; border: 0; border-radius: 2px; background: transparent; color: var(--green); cursor: pointer; font: inherit; font-size: 12px; text-align: left; text-decoration: underline; text-underline-offset: 3px; }
-.demonstration-trigger { display: block; margin-top: 2px; max-width: 100%; font-size: 11px; font-weight: 500; }
+.demonstration-trigger { display: flex; margin-top: 4px; }
 @media (pointer: coarse) {
     .exercise-media-controls button, .demonstration-trigger { min-height: 44px; }
-    .exercise-media-controls button { width: 44px; height: 44px; }
+    .exercise-media-controls button, .demonstration-trigger { width: 44px; height: 44px; }
 }
 .exercise-media-controls button:focus-visible, .demonstration-trigger:focus-visible, .exercise-demonstration button:focus-visible { outline: 2px solid var(--green); outline-offset: 3px; }
 .exercise-demonstration { width: min(520px, calc(100vw - 24px)); max-height: calc(100dvh - 24px); box-sizing: border-box; padding: 20px; border: 1px solid var(--line); border-radius: 10px; color: var(--ink); overflow-y: auto; }
